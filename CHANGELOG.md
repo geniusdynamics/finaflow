@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-10
+
 ### Added
 - **FinaBill bridge.** Admin ▸ FinaBill bridge stores the feedback URL and
   signing secret FinaBill issues for this instance (the secret encrypted at
@@ -14,7 +16,6 @@
 - **Instance tools in the MCP server.** With `FINAFLOW_CONTROLLER_KEY` and
   `FINAFLOW_CONTROLLER_ID` set, the MCP adds health, account list/detail,
   users, plans, hold/resume, plan change and user status tools.
-
 
 ## [1.6.0] - 2026-11-21
 
