@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-10
+
+### Added
+- `npm run release` creates the version's tag and GitHub Release with `gh`,
+  as the fallback for the Release tag workflow. It refuses a dirty tree or a
+  main that is not origin/main, and is a no-op when the release exists, so it
+  can run after every merge while GitHub Actions is unavailable.
+
 ## [1.7.0] - 2026-12-10
 
 ### Added
