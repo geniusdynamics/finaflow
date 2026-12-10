@@ -3,7 +3,7 @@
 
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { FinaFlowApiError, type FinaFlowClient } from "./client.js";
+import { FinaFlowApiError, type FinaFlowClient, type FinaFlowInstanceClient } from "./client.js";
 
 type ToolResult = {
   content: Array<{ type: "text"; text: string }>;
@@ -627,6 +627,170 @@ export function registerTools(server: McpServer, client: FinaFlowClient): void {
       const { confirm: _confirm, ...body } = args;
       const data = await client.post<Record<string, unknown>>("/daily-sales", body);
       return ok(data, "Daily sales ingested.");
+    } catch (error) {
+      return fail(error);
+    }
+  });
+}
+
+/**
+ * Instance-control tools: administer this FinaFlow deployment as a FinaBill
+ * controller. Registered only when a `fic_` controller key is configured, so a
+ * tenant-only setup never sees a tool it cannot call.
+ */
+export function registerInstanceTools(server: McpServer, client: FinaFlowInstanceClient): void {
+  server.registerTool("instance_health", {
+    title: "Instance health",
+    description: "Product, version and account/user counts of this FinaFlow instance.",
+    inputSchema: {},
+    annotations: { readOnlyHint: true },
+  }, async () => {
+    try {
+      const data = await client.get<Record<string, unknown>>("/health");
+      return ok(data, "Instance is reachable.");
+    } catch (error) {
+      return fail(error);
+    }
+  });
+
+  server.registerTool("list_instance_accounts", {
+    title: "List instance accounts",
+    description: "Every billable customer account on this instance, with plan, access and counts.",
+    inputSchema: {
+      search: z.string().optional(),
+      plan: z.string().optional(),
+      access: z.enum(["all", "held", "active"]).optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+      offset: z.number().int().min(0).optional(),
+    },
+    annotations: { readOnlyHint: true },
+  }, async (args) => {
+    try {
+      const data = await client.get<unknown[]>(`/accounts${query(args)}`);
+      return ok(data, `${Array.isArray(data) ? data.length : 0} account(s).`);
+    } catch (error) {
+      return fail(error);
+    }
+  });
+
+  server.registerTool("get_instance_account", {
+    title: "Get instance account",
+    description: "One account with its businesses and users.",
+    inputSchema: { accountId: z.string().min(1) },
+    annotations: { readOnlyHint: true },
+  }, async ({ accountId }) => {
+    try {
+      const data = await client.get<Record<string, unknown>>(`/accounts/${encodeURIComponent(accountId)}`);
+      return ok(data, "Account loaded.");
+    } catch (error) {
+      return fail(error);
+    }
+  });
+
+  server.registerTool("list_instance_users", {
+    title: "List instance users",
+    description: "Users across the instance, optionally for one account.",
+    inputSchema: {
+      accountId: z.string().optional(),
+      search: z.string().optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+      offset: z.number().int().min(0).optional(),
+    },
+    annotations: { readOnlyHint: true },
+  }, async (args) => {
+    try {
+      const data = await client.get<unknown[]>(`/users${query(args)}`);
+      return ok(data, `${Array.isArray(data) ? data.length : 0} user(s).`);
+    } catch (error) {
+      return fail(error);
+    }
+  });
+
+  server.registerTool("list_instance_plans", {
+    title: "List instance plans",
+    description: "The plan matrix this instance offers (free, starter, growth, pro).",
+    inputSchema: {},
+    annotations: { readOnlyHint: true },
+  }, async () => {
+    try {
+      const data = await client.get<unknown[]>("/plans");
+      return ok(data, `${Array.isArray(data) ? data.length : 0} plan(s).`);
+    } catch (error) {
+      return fail(error);
+    }
+  });
+
+  server.registerTool("hold_instance_account", {
+    title: "Hold instance account",
+    description: "Put an account on billing hold. Requires confirm: true.",
+    inputSchema: {
+      accountId: z.string().min(1),
+      reason: z.string().min(3).max(2000),
+      confirm,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true },
+  }, async ({ accountId, reason }) => {
+    try {
+      const data = await client.post<Record<string, unknown>>(`/accounts/${encodeURIComponent(accountId)}/hold`, { reason });
+      return ok(data, "Account held.");
+    } catch (error) {
+      return fail(error);
+    }
+  });
+
+  server.registerTool("resume_instance_account", {
+    title: "Resume instance account",
+    description: "Remove an account's billing hold. Requires confirm: true.",
+    inputSchema: {
+      accountId: z.string().min(1),
+      reason: z.string().min(3).max(2000),
+      confirm,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  }, async ({ accountId, reason }) => {
+    try {
+      const data = await client.post<Record<string, unknown>>(`/accounts/${encodeURIComponent(accountId)}/resume`, { reason });
+      return ok(data, "Account resumed.");
+    } catch (error) {
+      return fail(error);
+    }
+  });
+
+  server.registerTool("set_instance_account_plan", {
+    title: "Set instance account plan",
+    description: "Change an account's plan (optionally with an expiry). Requires confirm: true.",
+    inputSchema: {
+      accountId: z.string().min(1),
+      plan: z.enum(["free", "starter", "growth", "pro"]),
+      expiresOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      reason: z.string().min(3).max(2000),
+      confirm,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  }, async ({ accountId, plan, expiresOn, reason }) => {
+    try {
+      const data = await client.post<Record<string, unknown>>(`/accounts/${encodeURIComponent(accountId)}/plan`, { plan, expiresOn, reason });
+      return ok(data, "Plan updated.");
+    } catch (error) {
+      return fail(error);
+    }
+  });
+
+  server.registerTool("set_instance_user_status", {
+    title: "Set instance user status",
+    description: "Enable or disable a user on this instance. Requires confirm: true.",
+    inputSchema: {
+      accountId: z.string().min(1),
+      userId: z.number().int().positive(),
+      isActive: z.boolean(),
+      reason: z.string().min(3).max(2000),
+      confirm,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true },
+  }, async ({ accountId, userId, isActive, reason }) => {
+    try {
+      const data = await client.post<Record<string, unknown>>(`/users/${userId}/status`, { accountId, isActive, reason });
+      return ok(data, isActive ? "User enabled." : "User disabled.");
     } catch (error) {
       return fail(error);
     }

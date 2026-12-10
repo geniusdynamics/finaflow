@@ -33,6 +33,7 @@ import { serialize } from "cookie";
 import { createHash } from "node:crypto";
 import { TRPCError } from "@trpc/server";
 import { DEFAULT_TRIAL_DAYS, getPlanConfig } from "./lib/subscriptions";
+import { sendFinabillFeedback } from "./lib/finabill-bridge";
 import { provisionBusiness, seedBusinessAccounting } from "./lib/business-provisioning";
 import { markLeadConverted } from "./lib/leads";
 
@@ -774,6 +775,21 @@ export const localAuthRouter = createRouter({
         businessId = registration.businessId;
         locationId = registration.locationId;
         accountRefId = registration.accountRefId;
+
+        // Tell the FinaBill that resells this instance about the new account.
+        // Fire-and-forget: a missing bridge or an unreachable FinaBill must
+        // never fail a signup, and the bridge log records the outcome.
+        void sendFinabillFeedback({
+          event: "finaflow.account.created",
+          externalId: `finaflow-account-${accountRefId}`,
+          data: {
+            accountId,
+            name: businessName,
+            plan,
+            email: input.email,
+            held: false,
+          },
+        }).catch(() => {});
       } catch (error: unknown) {
         console.error("[register] signup failed", error);
 

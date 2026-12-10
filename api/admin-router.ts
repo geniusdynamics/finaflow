@@ -3,6 +3,7 @@
 import { z } from "zod";
 import { adminSupportRouter } from "./admin-support-router";
 import { adminControllersRouter } from "./admin-controllers-router";
+import { adminBridgeRouter } from "./admin-bridge-router";
 import { createRouter, adminProcedure } from "./middleware";
 import { getDb } from "./queries/connection";
 import { users, customerAccounts, userSessions, notifications, emailLogs, ownerBroadcasts, businesses, userBusinesses, passwordChangeEvents } from "@db/schema";
@@ -42,6 +43,9 @@ export const adminRouter = createRouter({
   ...adminSupportRouter._def.record,
   // Nested so the FinaBill controller procedures read as admin.controllers.*.
   controllers: adminControllersRouter,
+  // The FinaBill bridge: where FinaBill's feedback URL and secret are stored,
+  // and the signed events this instance sends back.
+  bridge: adminBridgeRouter,
   // Verify the caller is the configured super admin.
   verify: adminProcedure.query(() => ({ isSuperAdmin: true })),
 
