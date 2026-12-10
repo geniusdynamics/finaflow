@@ -1,7 +1,7 @@
 {
   "name": "my-app",
   "private": true,
-  "version": "1.7.0",
+  "version": "1.7.1",
   "type": "module",
   "scripts": {
     "dev": "scripts\\dev.cmd",
@@ -23,7 +23,8 @@
     "db:fix:ap": "tsx scripts/fix-duplicate-ap-accounts.ts",
     "db:fix:wallet": "tsx scripts/fix-mobile-wallet-transactions.ts",
     "db:push": "drizzle-kit push",
-    "db:reset:test": "tsx scripts/reset-test-db.ts"
+    "db:reset:test": "tsx scripts/reset-test-db.ts",
+    "release": "node scripts/release.mjs"
   },
   "portless": {
     "name": "finaflow",
