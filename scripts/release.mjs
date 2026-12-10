@@ -21,11 +21,13 @@ import { join } from "node:path";
 const dryRun = process.argv.includes("--dry-run");
 
 function run(command, args, options = {}) {
-  return execFileSync(command, args, {
+  const output = execFileSync(command, args, {
     encoding: "utf8",
     stdio: options.capture ? "pipe" : "inherit",
     ...options,
-  }).trim();
+  });
+  // With inherited stdio nothing is returned; only a captured value is text.
+  return typeof output === "string" ? output.trim() : "";
 }
 
 function fail(message) {
