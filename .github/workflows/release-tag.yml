@@ -1,0 +1,93 @@
+# Automatically stamps a release tag when a new version lands on main.
+#
+# The single source of truth is package.json's "version". A developer bumps it,
+# moves the CHANGELOG's [Unreleased] entries under the new version and merges to
+# main; this workflow reads the merged value and, if `v<version>` does not exist
+# yet, creates an annotated tag at the merge commit and opens a GitHub Release
+# whose body is that version's CHANGELOG section.
+#
+# It triggers on push-to-main rather than on the tag so the version and the tag
+# can never disagree: the tag is derived from what main actually says.
+name: Release tag
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Two merges in quick succession must not race on the same tag; queue rather
+# than cancel so a half-created tag cannot strand a run.
+concurrency:
+  group: release-tag-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  tag:
+    name: Tag and release the merged version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (full history, with tags)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version and create the tag if it is new
+        id: resolve
+        run: |
+          set -euo pipefail
+
+          VERSION=$(node -p "require('./package.json').version")
+          if [ -z "$VERSION" ]; then
+            echo "::error::Could not read version from package.json"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          # Make existing remote tags visible to the local repo.
+          git fetch --tags --quiet
+
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "Tag v$VERSION already exists — nothing to do."
+            echo "tagged=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Creating annotated tag v$VERSION at $(git rev-parse --short HEAD)…"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "v$VERSION" -m "Release v$VERSION"
+          git push origin "v$VERSION"
+          echo "tagged=true" >> "$GITHUB_OUTPUT"
+
+      - name: Extract this version's CHANGELOG section
+        if: steps.resolve.outputs.tagged == 'true'
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.resolve.outputs.version }}"
+
+          # Everything from `## [version]` down to the next `## [` heading.
+          awk -v v="$VERSION" '
+            /^## \[/ {
+              if (capture) exit
+              if ($0 ~ ("^## \\[" v "\\]")) capture = 1
+              next
+            }
+            capture { print }
+          ' CHANGELOG.md > release-notes.md
+
+          if [ ! -s release-notes.md ]; then
+            echo "No CHANGELOG section found for v$VERSION — releasing without notes."
+            printf '## v%s\n' "$VERSION" > release-notes.md
+          fi
+
+      - name: Create GitHub Release
+        if: steps.resolve.outputs.tagged == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.resolve.outputs.version }}
+          body_path: release-notes.md
+          token: ${{ secrets.GITHUB_TOKEN }}
