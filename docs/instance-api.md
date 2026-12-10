@@ -546,3 +546,23 @@ for the other fields and the feedback contract.
 - [API reference](/docs/api) — the interactive v1 reference.
 - [MCP server](/docs/mcp) — the separate agent surface, which never exposes
   instance control.
+
+## The FinaBill bridge (the other direction)
+
+The instance API above is FinaBill driving FinaFlow. The **FinaBill bridge** is
+FinaFlow reporting back:
+
+- FinaBill shows a **feedback URL** (`/api/webhooks/software/swi_…`) and a
+  **signing secret** (`swhsec_…`) for each managed FinaFlow instance.
+- Paste both in FinaFlow under **Admin ▸ FinaBill bridge**. The secret is
+  encrypted at rest with `APP_SECRET` and is write-only afterwards.
+- FinaFlow signs each event as `t=<unix seconds>,v1=<HMAC-SHA256 hex of
+  "<t>.<raw body>">` in the `x-fina-software-signature` header, the same
+  contract FinaBill verifies for every managed software instance.
+- A new account in FinaFlow sends `finaflow.account.created` with
+  `{ accountId, name, plan, email, held }`. FinaBill creates or updates the
+  platform account, attaches the FinaFlow subscription matching the package,
+  and re-projects the tenant into its customer list.
+- **Send test event** proves the bridge end to end, and the delivery log keeps
+  the last 25 attempts with the real HTTP status. A failed send never fails a
+  signup.
