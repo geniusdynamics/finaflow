@@ -12,7 +12,7 @@ import {
 } from "../admin-support-router";
 
 /** Version reported by GET /api/v1/instance/health (kept in step with package.json). */
-export const FINAFLOW_VERSION = "1.7.1";
+export const FINAFLOW_VERSION = "1.7.2";
 
 export const INSTANCE_PLANS = ["free", "starter", "growth", "pro"] as const;
 export type InstancePlan = (typeof INSTANCE_PLANS)[number];

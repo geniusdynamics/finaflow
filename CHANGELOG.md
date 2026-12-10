@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [1.7.2] - 2026-12-10
+
+### Fixed
+- `npm run release` no longer crashes on inherited command output
+  (`execFileSync` returns null without a captured pipe).
+
 ## [1.7.1] - 2026-12-10
 
 ### Added
