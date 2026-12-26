@@ -82,7 +82,7 @@ identity even if both are allowlisted.
 
 | Scope | Grants |
 | --- | --- |
-| `instance:read` | `GET /health`, the account list and detail, the user list, the plan catalogue. |
+| `instance:read` | `GET /health`, controller inventory, the account list and detail, the user list, the plan catalogue. |
 | `instance:manage` | `POST` hold, resume, plan and user status. |
 
 `instance:manage` does not imply `instance:read`; grant both when the controller
@@ -125,6 +125,7 @@ request rejected by any check does not.
 | Method | Path | Scope | Purpose |
 | --- | --- | --- | --- |
 | `GET` | `/api/v1/instance/health` | `instance:read` | Liveness, product and counts. |
+| `GET` | `/api/v1/instance/controller-inventory` | `instance:read` | Owners, businesses, access state, priced offers and exclusions. |
 | `GET` | `/api/v1/instance/accounts` | `instance:read` | Paginated account register. |
 | `GET` | `/api/v1/instance/accounts/{accountId}` | `instance:read` | One account with its businesses and users. |
 | `POST` | `/api/v1/instance/accounts/{accountId}/hold` | `instance:manage` | Put the account on billing hold. |
@@ -162,6 +163,42 @@ X-Fina-Controller-Id: ACC-7F3K9Q
 `version` is the FinaFlow release reported in `package.json`. `accountCount`
 and `userCount` count non-deleted rows on this instance. A connection test only
 proves this route and the read scope; it does not prove `instance:manage`.
+
+### Controller inventory
+
+`GET /api/v1/instance/controller-inventory?offset=0&limit=50` uses the same
+`fic_…` bearer key and `X-Fina-Controller-Id` as health. Start at offset 0;
+`limit` defaults to 25 (1–100). Read `data.installationId`, `revision`,
+`offset`, `total`, `accounts` and `plans`. Advance by the accounts returned
+until `total` eligible accounts have been read. Restart if the installation,
+revision or total changes. Only the first page carries offers and `exclusions`;
+later pages return `plans: []`.
+
+Each account has a string `id`, an `owner` (`id`, `name`, `email`),
+`businesses` (`id`, `name`), `accessStatus` and, when valid, `planCode`.
+Held, inactive, paused or suspended accounts remain visible as `suspended`.
+Otherwise expired accounts show `expired`, trial and active accounts show
+`active`, and other states show `unknown`.
+
+Review each exclusion’s `kind`, `id` and `reason`. Invalid account IDs,
+invalid owner contacts and accounts without exactly one active owner are
+skipped. Businesses with invalid names or unresolved account links are also
+skipped. Missing installation identity or malformed catalogue data can fail
+the read with `409`.
+
+Each priced offer has `id` and `code` in the form
+`<plan>:<interval>:<intervalCount>:<currency>`, a `name`, `interval`,
+`intervalCount`, `currency` and a decimal-string `price` for the full period.
+An explicit zero is valid. Annual marketing figures are rounded monthly
+equivalents: never multiply them to infer a rate. Offers without a full-period
+amount and custom plans without offers appear in `exclusions`.
+
+In FinaBill, preview the import, verify any suggested local customer by owner
+ID and email, select the customer and preview again before applying. FinaBill
+can reuse the controller’s linked software product and create inactive local
+plans. Staff link each imported service to a plan and optionally an existing
+subscription separately. Access status and business counts are for review;
+the inventory read creates no subscriptions or charges.
 
 ### List accounts
 
@@ -503,27 +540,29 @@ locally.
   FinaFlow does not notify FinaBill when a key is rotated or revoked. A rotation
   is a manual copy from the admin panel into FinaBill; until it is done, calls
   fail with `401`.
-- **Plan import.** The plan catalogue is read-only. FinaFlow plans are not
-  imported into FinaBill, mirrored or reconciled.
+- **Automatic plan synchronization.** FinaBill can import priced offers after
+  review. Later reads do not overwrite local prices.
 - **Usage metering.** `health` reports account and user counts; there is no
-  transaction, storage or seat usage feed, and no billing reconciliation.
+  transaction, storage or seat usage feed.
 - **Tenant provisioning.** The API does not create accounts, businesses or
   users, does not delete them, and does not change a business's own plan
   independently of its account.
-- **Feedback events.** FinaFlow does not push events back to FinaBill; a
-  controller learns state by calling the API.
+- **Inventory push.** The controlling FinaBill worker rotates through up to
+  25 enrolled senders per poll. A changed revision queues a signed
+  `inventory.changed` hint to FinaBill’s own receiver for a fresh authenticated
+  preview only. This requires no legacy bridge or per-account grants.
 
 ## Connecting from FinaBill
 
-The controller id FinaBill presents is the FinaBill business's own **platform
-account id** (`customer_accounts.account_id`, for example `ACC-7F3K9Q`) — not
-the instance id, the feedback id or a business id.
+FinaBill defaults to its business’s **platform account id**
+(`customer_accounts.account_id`, for example `ACC-7F3K9Q`). If using an
+explicit controller ID override, register that exact value in FinaFlow.
 
 1. In FinaBill, note the business's platform account id (**My Account**, or
    Platform accounts in `/platform`).
 2. In FinaFlow, open **Admin ▸ FinaBill controllers** and create a controller:
    name it for the FinaBill deployment, enter that account id, and grant
-   `instance:read` plus `instance:manage`.
+   `instance:read`. Add `instance:manage` only for remote changes.
 3. Copy the `fic_…` key from the create result. It is shown once.
 4. In FinaBill, open **Software ▸ Add software**, choose kind **FinaFlow**, enter
    the FinaFlow origin (`https://finaflow.example.com`) and paste the key.
@@ -535,8 +574,8 @@ the instance id, the feedback id or a business id.
    state on every open, so a change made in FinaFlow's admin panel appears on the
    next open.
 
-FinaBill refuses a FinaFlow instance when the business has no platform account
-id, before reading or sending the key. See FinaBill's software-management guide
+Configure a controller ID if the business lacks a platform account ID.
+See FinaBill's software-management guide
 for the other fields and the feedback contract.
 
 ## Related reading
@@ -559,10 +598,18 @@ FinaFlow reporting back:
 - FinaFlow signs each event as `t=<unix seconds>,v1=<HMAC-SHA256 hex of
   "<t>.<raw body>">` in the `x-fina-software-signature` header, the same
   contract FinaBill verifies for every managed software instance.
-- A new account in FinaFlow sends `finaflow.account.created` with
-  `{ accountId, name, plan, email, held }`. FinaBill creates or updates the
-  platform account, attaches the FinaFlow subscription matching the package,
-  and re-projects the tenant into its customer list.
-- **Send test event** proves the bridge end to end, and the delivery log keeps
-  the last 25 attempts with the real HTTP status. A failed send never fails a
-  signup.
+- Signup can send `finaflow.account.created`. By default it stays in the
+  FinaBill inbox. **Send test event** checks delivery; an HTTP success does
+  not establish that billing changed.
+
+**Legacy migration warning:** Remove all instance-wide `allowAccountProjection`
+entries from FinaBill’s server-side `FINAFLOW_FEEDBACK_BINDINGS` before upgrade.
+One invalid entry invalidates the entire array. Verify ownership independently
+and provision missing accounts separately. Only existing active, unsuspended
+standard accounts qualify. For each account pin `businessId` (managing business),
+`publicId` (instance), `sourceAccountId` (signed ID matching the local account
+ID), `accountRefId` (local numeric row ID) and `secretSha256` (lowercase SHA-256
+hex of the current UTF-8 signing secret). A matching grant allows supported
+events to update the bound subscription and customer projection. On rotation,
+update the bridge secret and fingerprint together. Verify with a new event ID;
+previously ignored events remain ignored.

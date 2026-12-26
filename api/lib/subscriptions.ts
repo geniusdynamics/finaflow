@@ -10,10 +10,22 @@ export const TRIAL_EXTENSION_DAYS = 14;
 export const TRIAL_JOB_INTERVAL_MS = 5 * 60 * 1000;
 const UNLIMITED_QUOTA = 999999;
 
+// The annual marketing figures are rounded monthly equivalents. Only an
+// explicit full-period amount may replace the annual exclusion.
+function monthlyKes(price: string) {
+  return {
+    priceLabel: `KES ${price.replace(/\.00$/, "").replace(/\B(?=(\d{3})+(?!\d))/g, ",")}/mo`,
+    offers: [
+      { interval: "month", intervalCount: 1, currency: "KES", price },
+      { interval: "year", intervalCount: 1, currency: "KES", price: null },
+    ],
+  } as const;
+}
+
 export const PLAN_MATRIX = {
   free: {
     label: "Free",
-    priceLabel: "KES 0/mo",
+    ...monthlyKes("0.00"),
     maxBusinesses: 1,
     maxBranches: 1,
     maxUsers: 1,
@@ -23,7 +35,7 @@ export const PLAN_MATRIX = {
   },
   starter: {
     label: "Starter",
-    priceLabel: "KES 500/mo",
+    ...monthlyKes("500.00"),
     maxBusinesses: 1,
     maxBranches: 1,
     maxUsers: 3,
@@ -33,7 +45,7 @@ export const PLAN_MATRIX = {
   },
   growth: {
     label: "Growth",
-    priceLabel: "KES 1,500/mo",
+    ...monthlyKes("1500.00"),
     maxBusinesses: 3,
     maxBranches: 5,
     maxUsers: 5,
@@ -43,7 +55,7 @@ export const PLAN_MATRIX = {
   },
   pro: {
     label: "Pro",
-    priceLabel: "KES 3,000/mo",
+    ...monthlyKes("3000.00"),
     maxBusinesses: 10,
     maxBranches: 99,
     maxUsers: 99,
@@ -54,6 +66,7 @@ export const PLAN_MATRIX = {
   partner: {
     label: "Partner",
     priceLabel: "Custom",
+    offers: [],
     maxBusinesses: 99,
     maxBranches: 99,
     maxUsers: 99,

@@ -6,6 +6,7 @@ import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import type { InstanceVariables } from "../../lib/instance-auth";
 import { resolveInstanceKeyMiddleware } from "../../lib/instance-auth";
+import { controllerInventory } from "../../lib/controller-inventory";
 import {
   errorResponse,
   paginatedResponse,
@@ -109,6 +110,23 @@ function handleError(c: Context, error: unknown) {
     error instanceof Error ? error.message : "Internal server error"
   );
 }
+
+instance.get(
+  "/controller-inventory",
+  resolveInstanceKeyMiddleware("instance:read"),
+  async c => {
+    c.header("Cache-Control", "private, no-store");
+    const parsed = z.object(pageQuery).safeParse(queryObject(c));
+    if (!parsed.success) return validationError(c, parsed.error);
+    try {
+      return successResponse(c, await controllerInventory(parsed.data));
+    } catch (error) {
+      if (error instanceof TRPCError && error.code === "CONFLICT")
+        return handleError(c, error);
+      return errorResponse(c, 500, "INTERNAL_ERROR", "Inventory unavailable");
+    }
+  }
+);
 
 instance.get(
   "/health",

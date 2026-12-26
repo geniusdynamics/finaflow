@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-26
+
+### Added
+- `GET /api/v1/instance/controller-inventory` lets an allowlisted `instance:read`
+  controller (with `X-Fina-Controller-Id`) walk owners, businesses, access state
+  and priced offers across pages. Accounts with no unique active owner or an
+  invalid owner contact, businesses with invalid names or unresolved account
+  links, custom/unpriced plans, and offers without an explicit full-period price
+  are excluded and reported in `exclusions` rather than aborting the read.
+  Missing installation identity or malformed catalogue data returns `409`.
+  Migration `0039_instance_identity` persists the installation UUID. Monthly
+  prices are explicit offers (`<plan>:month:1:KES`); annual marketing figures
+  are rounded monthly equivalents and are excluded unless an explicit full-period
+  amount is supplied. Integration tests cover controller credentials, paging,
+  revision changes, exclusions and conflicts.
+
 ## [1.7.2] - 2026-12-10
 
 ### Fixed

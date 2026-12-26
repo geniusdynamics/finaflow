@@ -3,6 +3,8 @@
 import { sql } from "drizzle-orm";
 import {
   pgTable,
+  check,
+  uuid,
   pgEnum,
   serial,
   bigint,
@@ -118,6 +120,13 @@ export type ItemType = typeof itemTypeEnum.enumValues[number];
 export type DepreciationMethod = typeof depreciationMethodEnum.enumValues[number];
 export type AccountingClass = typeof accountingClassEnum.enumValues[number];
 export type RevenueCategoryType = typeof revenueCategoryTypeEnum.enumValues[number];
+
+export const instanceIdentity = pgTable("instance_identity", {
+  singleton: boolean("singleton").primaryKey().default(true),
+  installationId: uuid("installation_id").defaultRandom().notNull(),
+}, table => ({
+  singletonOnly: check("instance_identity_singleton", sql`${table.singleton}`),
+}));
 
 export const customerAccounts = pgTable("customer_accounts", {
   id: serial("id").primaryKey(),

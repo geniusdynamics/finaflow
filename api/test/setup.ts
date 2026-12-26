@@ -183,7 +183,7 @@ async function applyMigrationFile(testPool: pg.Pool, filePath: string): Promise<
   }
 }
 
-async function ensureTestDatabase(): Promise<void> {
+async function createDefaultTestDatabase(): Promise<void> {
   const adminPool = new pg.Pool({
     connectionString: "postgresql://postgres:postgres@127.0.0.1:5432/postgres",
     max: 1,
@@ -203,7 +203,11 @@ async function ensureTestDatabase(): Promise<void> {
     }
   }
   await adminPool.end();
+}
 
+async function ensureTestDatabase(): Promise<void> {
+  // A caller-supplied database is already provisioned and may be on another cluster.
+  if (!process.env.TEST_DATABASE_URL) await createDefaultTestDatabase();
   const testPool = new pg.Pool({
     connectionString: process.env.DATABASE_URL,
     max: 1,
