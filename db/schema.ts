@@ -121,6 +121,12 @@ export type DepreciationMethod = typeof depreciationMethodEnum.enumValues[number
 export type AccountingClass = typeof accountingClassEnum.enumValues[number];
 export type RevenueCategoryType = typeof revenueCategoryTypeEnum.enumValues[number];
 
+export const subscriptionJobSchedule = pgTable("subscription_job_schedule", {
+  job: text("job").primaryKey(),
+  schedule: text("schedule").notNull(),
+  nextDue: timestamp("next_due", { withTimezone: true }).notNull(),
+});
+
 export const instanceIdentity = pgTable("instance_identity", {
   singleton: boolean("singleton").primaryKey().default(true),
   installationId: uuid("installation_id").defaultRandom().notNull(),

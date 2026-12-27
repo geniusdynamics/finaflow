@@ -4,6 +4,7 @@
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "fs";
 import { join } from "path";
+import { execFileSync } from "node:child_process";
 
 const MIGRATION_PATH = join(
   process.cwd(),
@@ -106,15 +107,26 @@ describe("Dockerfile and package.json wiring", () => {
   });
 
   it("Dockerfile CMD chain runs the new fix script after AP fix and before app boot", () => {
-    const cmdMatch = dockerfile.match(/CMD \[\s*"sh",\s*"-c",\s*"([^"]+)"\s*\]/);
-    expect(cmdMatch).toBeTruthy();
-    const chain = cmdMatch![1];
+    const chain = JSON.parse(dockerfile.match(/^CMD (.+)$/m)![1])[2];
     const apIdx = chain.indexOf("fix-duplicate-ap-accounts.ts");
     const walletIdx = chain.indexOf("fix-mobile-wallet-transactions.ts");
     const bootIdx = chain.indexOf("node dist/boot.js");
     expect(apIdx).toBeGreaterThan(-1);
     expect(walletIdx).toBeGreaterThan(apIdx);
     expect(bootIdx).toBeGreaterThan(walletIdx);
+  });
+
+  it.each(["", "false", "1", "true"])("only opts into AP repair for literal true (%s)", value => {
+    const chain = JSON.parse(dockerfile.match(/^CMD (.+)$/m)![1])[2];
+    const output = execFileSync("sh", ["-c", `npx() { echo "$2"; }\n${chain.replace("exec node", "echo")}`], {
+      env: { RUN_AP_REPAIR: value }, encoding: "utf8",
+    });
+    expect(output.trim().split("\n")).toEqual([
+      "scripts/run-migrations.ts",
+      ...(value === "true" ? ["scripts/fix-duplicate-ap-accounts.ts"] : []),
+      "scripts/fix-mobile-wallet-transactions.ts",
+      "dist/boot.js",
+    ]);
   });
 
   it("package.json exposes db:fix:wallet script", () => {

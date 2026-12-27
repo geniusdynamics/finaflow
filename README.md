@@ -238,6 +238,22 @@ Key configuration is documented in `.env.example`. Essential variables:
 | `RATE_LIMIT_WINDOW_MS` | `60000` | Rate limit window in ms |
 | `RATE_LIMIT_MAX_LOGIN` | `10` | Max login attempts per window |
 | `RATE_LIMIT_MAX_API` | `100` | Max API requests per window |
+| `RUN_AP_REPAIR` | `false` | Docker startup runs the one-time duplicate AP repair only for the exact value `true`. Remove it after an approved repair. |
+| `SUBSCRIPTION_SWEEP_UTC` | unset | Set `HH:mm` in 24-hour UTC (for example `08:24`) to schedule the subscription sweep and digest. Invalid values prevent startup. Unset retains the startup sweep and daily interval. |
+
+Set the same runtime values on every replica. For a rollout preserving an
+08:24 UTC sweep, set `SUBSCRIPTION_SWEEP_UTC=08:24` and leave `RUN_AP_REPAIR`
+unset or `false`. Deploy away from the scheduled minute while an older
+server is running: older versions do not participate in job locking.
+
+Migration `0040` adds `subscription_job_schedule`. On first start or a
+change of configured time, the scheduler records the next future UTC slot.
+Trial processing starts after five minutes and repeats every five minutes.
+Restarts retain pending deadlines. Overdue jobs catch up once after a
+one-minute delay; failed jobs retry after one minute. Replicas lock each
+job's row through completion. A crash after external delivery but before
+recording success can still cause a retry; check delivery logs before
+manually replaying a digest.
 
 ## Contributing
 

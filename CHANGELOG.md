@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Changed
+- Docker startup now requires `RUN_AP_REPAIR=true` for the one-time AP repair.
+  Trial jobs wait five minutes on first start. `SUBSCRIPTION_SWEEP_UTC`
+  optionally anchors sweeps and digests to UTC. Migration `0040` stores job
+  deadlines across restarts. Tests cover opt-in startup, timing, overlapping
+  replicas, retry, and shutdown.
+
+### Fixed
+- Controller inventory keeps owners and page revisions stable across business
+  switches. Regression tests cover switched owners, accounts with only legacy
+  numeric owner links, and conflicting business links.
+
 ## [1.8.0] - 2026-12-26
 
 ### Added
