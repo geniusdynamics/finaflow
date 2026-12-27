@@ -238,6 +238,38 @@ Key configuration is documented in `.env.example`. Essential variables:
 | `RATE_LIMIT_WINDOW_MS` | `60000` | Rate limit window in ms |
 | `RATE_LIMIT_MAX_LOGIN` | `10` | Max login attempts per window |
 | `RATE_LIMIT_MAX_API` | `100` | Max API requests per window |
+| `RUN_AP_REPAIR` | `false` | Docker startup runs the one-time duplicate AP repair only for the exact value `true`. Remove it after an approved repair. |
+| `SUBSCRIPTION_SWEEP_UTC` | unset | Set `HH:mm` in 24-hour UTC (for example `08:24`) to schedule the subscription sweep and digest. Invalid values prevent startup. Unset retains the startup sweep and daily interval. |
+
+Set the same runtime values on every replica. For a rollout preserving an
+08:24 UTC sweep, set `SUBSCRIPTION_SWEEP_UTC=08:24` and leave `RUN_AP_REPAIR`
+unset or `false`. Deploy away from the scheduled minute while an older
+server is running: older versions do not participate in job locking.
+
+Standalone startup requires the singleton installation identity from `0039`
+and successful initialization of both job rows from `0040` before listening.
+Docker checks `/health` on `127.0.0.1` using `PORT` (default `3200`).
+
+The transactional startup runner warns and defers exactly
+`0017_steep_tarantula.sql` when pending, on both upgrades and new installs.
+It has never been able to build these 40 concurrent indexes inside a
+transaction. It creates no indexes for that file and writes no applied
+marker. Existing markers, including historical filenames no longer in the
+repository, remain intact. No runtime flag is required. Plan concurrent
+index maintenance separately; verify definitions and validity before
+recording completion. Other unrecovered migration errors exit nonzero and
+stop the Docker startup chain. Duplicate-object recovery is limited to
+historical files before `0039`.
+
+Migration `0040` adds `subscription_job_schedule`. On first start or a
+change of configured time, the scheduler records the next future UTC slot.
+Trial processing starts after five minutes and repeats every five minutes.
+Restarts retain pending deadlines. Overdue jobs catch up once after a
+one-minute delay; failed jobs share a persisted one-minute retry deadline.
+After success the configured daily time resumes. Replicas lock each
+job's row through completion. A crash after external delivery but before
+recording success can still cause a retry; check delivery logs before
+manually replaying a digest.
 
 ## Contributing
 

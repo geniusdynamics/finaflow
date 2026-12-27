@@ -2,6 +2,44 @@
 
 ## [Unreleased]
 
+### Fixed
+- The migration runner stops on required failures and explicitly defers
+  `0017_steep_tarantula.sql` without marking it applied. Integration coverage
+  exercises installation, historical upgrades, failures and reruns.
+
+### Fixed
+- Standalone startup checks the installation identity and both job schedules
+  before listening. Docker checks the actual IPv4 health endpoint. Regression
+  tests cover missing prerequisites and shared retry deadlines across replicas.
+
+### Changed
+- Docker startup now requires `RUN_AP_REPAIR=true` for the one-time AP repair.
+  Trial jobs wait five minutes on first start. `SUBSCRIPTION_SWEEP_UTC`
+  optionally anchors sweeps and digests to UTC. Migration `0040` stores job
+  deadlines across restarts. Tests cover opt-in startup, timing, overlapping
+  replicas, retry, and shutdown.
+
+### Fixed
+- Controller inventory keeps owners and page revisions stable across business
+  switches. Regression tests cover switched owners, accounts with only legacy
+  numeric owner links, and conflicting business links.
+
+## [1.8.0] - 2026-12-26
+
+### Added
+- `GET /api/v1/instance/controller-inventory` lets an allowlisted `instance:read`
+  controller (with `X-Fina-Controller-Id`) walk owners, businesses, access state
+  and priced offers across pages. Accounts with no unique active owner or an
+  invalid owner contact, businesses with invalid names or unresolved account
+  links, custom/unpriced plans, and offers without an explicit full-period price
+  are excluded and reported in `exclusions` rather than aborting the read.
+  Missing installation identity or malformed catalogue data returns `409`.
+  Migration `0039_instance_identity` persists the installation UUID. Monthly
+  prices are explicit offers (`<plan>:month:1:KES`); annual marketing figures
+  are rounded monthly equivalents and are excluded unless an explicit full-period
+  amount is supplied. Integration tests cover controller credentials, paging,
+  revision changes, exclusions and conflicts.
+
 ## [1.7.2] - 2026-12-10
 
 ### Fixed

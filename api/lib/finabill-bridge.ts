@@ -4,7 +4,7 @@
 // ABOUTME: so the bridge needs no migration and survives restarts.
 
 import crypto from "node:crypto";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { appSettings } from "@db/schema";
 import { getDb } from "../queries/connection";
 import { decryptString, encryptString } from "./crypto";

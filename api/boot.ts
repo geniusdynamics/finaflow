@@ -17,8 +17,9 @@ import { csrfProtection } from "./lib/csrf";
 import { apiLimiter, loginLimiter, lookupAccountLimiter, connectLimiter, subscriptionWriteLimiter } from "./lib/rate-limit";
 import { getDb, closePool } from "./queries/connection";
 import { sql } from "drizzle-orm";
-import { processTrialLifecycle, TRIAL_JOB_INTERVAL_MS } from "./lib/subscriptions";
-import { runSubscriptionSweep, SUBSCRIPTION_SWEEP_INTERVAL_MS } from "./lib/subscription-sweep";
+import { processTrialLifecycle } from "./lib/subscriptions";
+import { runSubscriptionSweep } from "./lib/subscription-sweep";
+import { startSubscriptionJobs } from "./lib/subscription-scheduler";
 import { sendSubscriptionDigestEmails } from "./lib/subscription-digest";
 import { shouldStartStandaloneServer } from "./lib/server-runtime";
 import { walletRegistry } from "./lib/mobile-wallet/provider-registry";
@@ -656,51 +657,32 @@ const { serve } = await import("@hono/node-server");
 const { serveStaticFiles } = await import("./lib/vite");
 serveStaticFiles(app as never);
 
-async function runTrialLifecycleJob() {
-  try {
+const runStandaloneServer = shouldStartStandaloneServer({
+  DEV: process.env.NODE_ENV === "development",
+});
+
+const subscriptionJobs = runStandaloneServer ? await startSubscriptionJobs({
+  db: getDb(),
+  sweepUtc: process.env.SUBSCRIPTION_SWEEP_UTC,
+  async trial() {
     const result = await processTrialLifecycle(getDb());
     if (result.remindersSent || result.downgraded || result.activated) {
       console.log("[subscriptions] trial lifecycle processed", result);
     }
-  } catch (error) {
-    console.error("[subscriptions] trial lifecycle job failed", error);
-    Sentry.captureException(error);
-  }
-}
-
-async function runSubscriptionSweepJob() {
-  try {
+  },
+  async sweep() {
     const result = await runSubscriptionSweep(getDb());
     const activity = Object.values(result).reduce((a, b) => a + b, 0);
     if (activity > 0) {
       console.log("[subscriptions] sweep processed", result);
     }
     await sendSubscriptionDigestEmails(getDb());
-  } catch (error) {
-    console.error("[subscriptions] sweep job failed", error);
+  },
+  onError(job, error) {
+    console.error(`[subscriptions] ${job} job failed`, error);
     Sentry.captureException(error);
-  }
-}
-
-const runStandaloneServer = shouldStartStandaloneServer({
-  DEV: process.env.NODE_ENV === "development",
-});
-
-let trialLifecycleTimer: NodeJS.Timeout | null = null;
-let subscriptionSweepTimer: NodeJS.Timeout | null = null;
-if (runStandaloneServer) {
-  trialLifecycleTimer = setInterval(() => {
-    void runTrialLifecycleJob();
-  }, TRIAL_JOB_INTERVAL_MS);
-  trialLifecycleTimer.unref();
-  void runTrialLifecycleJob();
-
-  subscriptionSweepTimer = setInterval(() => {
-    void runSubscriptionSweepJob();
-  }, SUBSCRIPTION_SWEEP_INTERVAL_MS);
-  subscriptionSweepTimer.unref();
-  void runSubscriptionSweepJob();
-}
+  },
+}) : null;
 
 // ── Startup initialization ──────────────────────────────────────────
 
@@ -753,12 +735,7 @@ const server = runStandaloneServer
 const shutdown = async (signal: string) => {
   console.log(`Received ${signal}, shutting down gracefully...`);
 
-  if (trialLifecycleTimer) {
-    clearInterval(trialLifecycleTimer);
-  }
-  if (subscriptionSweepTimer) {
-    clearInterval(subscriptionSweepTimer);
-  }
+  const drained = subscriptionJobs?.stop();
 
   if (!server) {
     await closePool();
@@ -766,6 +743,7 @@ const shutdown = async (signal: string) => {
   }
 
   server.close(async () => {
+    await drained;
     await closePool();
     console.log("Server shut down");
     process.exit(0);

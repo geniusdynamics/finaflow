@@ -204,6 +204,20 @@
       "when": 1795239692684,
       "tag": "0038_instance_controllers",
       "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1798243200000,
+      "tag": "0039_instance_identity",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1798329600000,
+      "tag": "0040_subscription_job_schedule",
+      "breakpoints": true
     }
   ]
 }
