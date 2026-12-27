@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { createRouter, authedQuery } from "./middleware";
+import { createRouter, payrollQuery, payrollProcess, requireAuthorizedLocation } from "./middleware";
 import { getDb } from "./queries/connection";
 import { payrollSettings } from "@db/schema";
 import { eq } from "drizzle-orm";
@@ -7,15 +7,16 @@ import { computePaye, computeNssf, PERSONAL_RELIEF } from "./lib/tax";
 import { d } from "./lib/decimal";
 
 export const payrollSettingsRouter = createRouter({
-  get: authedQuery
+  get: payrollQuery
     .input(z.object({ locationId: z.number() }))
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
+      await requireAuthorizedLocation(ctx, input.locationId);
       const db = getDb();
       const rows = await db.select().from(payrollSettings).where(eq(payrollSettings.locationId, input.locationId)).limit(1);
       return rows[0] ?? null;
     }),
 
-  update: authedQuery
+  update: payrollProcess
     .input(z.object({
       locationId: z.number(),
       nhifRate: z.string().optional(),
@@ -29,7 +30,8 @@ export const payrollSettingsRouter = createRouter({
       insuranceRelief: z.string().optional(),
       payeBands: z.any().optional(),
     }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
+      await requireAuthorizedLocation(ctx, input.locationId);
       const db = getDb();
       const { locationId, ...updates } = input;
       const existing = await db.select().from(payrollSettings).where(eq(payrollSettings.locationId, locationId)).limit(1);
@@ -42,13 +44,14 @@ export const payrollSettingsRouter = createRouter({
       return { success: true };
     }),
 
-  compute: authedQuery
+  compute: payrollQuery
     .input(z.object({
       grossPay: z.number(),
       locationId: z.number(),
       insurancePremium: z.number().optional().default(0),
     }))
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
+      await requireAuthorizedLocation(ctx, input.locationId);
       const db = getDb();
       const { grossPay, locationId, insurancePremium } = input;
 

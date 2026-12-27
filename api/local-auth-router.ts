@@ -8,8 +8,6 @@ import {
   userLocations,
   businesses,
   customerAccounts,
-  locations,
-  accounts,
   refreshTokens,
   appSettings,
   userSessions,
@@ -22,6 +20,7 @@ import { eq, and, or, isNull, sql, desc } from "drizzle-orm";
 import * as jose from "jose";
 import { env } from "./lib/env";
 import { hashPassword, verifyPassword } from "./lib/password";
+import { isPlatformAdmin } from "./lib/tenant-scope";
 import { generateCsrfToken } from "./lib/csrf";
 import { logAudit } from "./lib/audit";
 import { isEmailConfiguredAsync } from "./lib/email";
@@ -73,12 +72,6 @@ function normalizeAccountId(value: string): string {
   return value.toUpperCase().replace(/[^A-Z0-9]/g, "").substring(0, 100);
 }
 
-type InsertBusiness = typeof businesses.$inferInsert;
-type InsertUserBusiness = typeof userBusinesses.$inferInsert;
-type InsertLocation = typeof locations.$inferInsert;
-type InsertAccount = typeof accounts.$inferInsert;
-type SeedDefaultsResultValue = string | string[] | { created: string[]; updated: string[] };
-type SeedDefaultsResult = Record<string, SeedDefaultsResultValue>;
 type DatabaseError = {
   code?: string;
   detail?: string;
@@ -257,17 +250,6 @@ export const localAuthRouter = createRouter({
       const biz = await findPrimaryBusinessForAccount(db, accountId, account?.id ?? null);
       if (!biz) throw new Error("Account not found");
 
-      const usersInBiz = await db.select({
-        id: users.id, name: users.name, username: users.username, role: users.role,
-      }).from(users)
-        .innerJoin(userBusinesses, eq(userBusinesses.userId, users.id))
-        .where(and(
-          eq(userBusinesses.businessId, biz.id),
-          eq(userBusinesses.isActive, true),
-          isNull(users.deletedAt),
-          eq(users.isActive, true),
-        ));
-
       // Only expose the minimal public fields needed for the login UI.
       // The full business row contains PII (kraPin, email, phone) and plan/limits.
       const publicBusiness = {
@@ -276,7 +258,7 @@ export const localAuthRouter = createRouter({
         name: biz.name,
       };
 
-      return { business: publicBusiness, users: usersInBiz };
+      return { business: publicBusiness };
     }),
 
   checkAccountAvailability: publicQuery
@@ -409,7 +391,7 @@ export const localAuthRouter = createRouter({
           accountRefId,
           permissions,
           accountAccess,
-          isSuperAdmin: accountId === env.superAdminAccount,
+          isSuperAdmin: isPlatformAdmin(user),
         }
       };
     }),
@@ -505,7 +487,7 @@ export const localAuthRouter = createRouter({
       assignedLocationIds,
       enforceUserLocation,
       permissions,
-      isSuperAdmin: (currentBusiness?.accountId ?? user.accountId ?? "") === env.superAdminAccount,
+      isSuperAdmin: isPlatformAdmin(user),
     };
   }),
 
@@ -612,7 +594,7 @@ export const localAuthRouter = createRouter({
                 accountRefId: retryUser.accountRefId ?? retryBizRows[0].accountRefId ?? retryAccount?.id ?? null,
                 referralApplied: false,
                 permissions: retryPermissions,
-                isSuperAdmin: accountId === env.superAdminAccount,
+                isSuperAdmin: isPlatformAdmin(retryUser),
               },
             };
           }
@@ -922,170 +904,10 @@ export const localAuthRouter = createRouter({
           phone: input.phone || null,
           accountId, accountRefId, referralApplied: firstMonthDiscountApplied,
           permissions,
-          isSuperAdmin: accountId === env.superAdminAccount,
+          isSuperAdmin: isPlatformAdmin({ role: "owner", accountId }),
         }
       };
     }),
-
-  seedDefaults: publicQuery.mutation(async () => {
-    const db = getDb();
-    const results: SeedDefaultsResult = {};
-
-    // Ensure customer_accounts entry exists for DEMO
-    let demoAccountRefId: number;
-    let demoAccount = await findCustomerAccount(db, "DEMO");
-    if (!demoAccount) {
-      const [newAccount] = await db.insert(customerAccounts).values({
-        accountId: "DEMO",
-        name: "Finaflow Demo Account",
-        plan: "pro",
-        maxBusinesses: 99,
-        maxUsers: 99,
-        maxTransactionsPerMonth: 999999,
-        subscriptionStatus: "active",
-        features: {},
-        isActive: true,
-      }).returning({ id: customerAccounts.id });
-      demoAccount = await findCustomerAccount(db, "DEMO");
-      demoAccountRefId = newAccount.id;
-      results.customerAccount = "created";
-    } else {
-      demoAccountRefId = demoAccount.id;
-      results.customerAccount = "existing";
-    }
-
-    const demoBiz = await db.select().from(businesses)
-      .where(and(eq(businesses.accountId, "DEMO"), isNull(businesses.deletedAt)))
-      .limit(1);
-    let demoBizId: number;
-    if (demoBiz.length === 0) {
-      const demoBusinessValues: InsertBusiness = {
-        accountId: "DEMO",
-        accountRefId: demoAccountRefId,
-        name: "Finaflow Demo Business",
-        slug: "finaflow-demo",
-        plan: "pro",
-        maxBranches: 99,
-        maxUsers: 99,
-        isDemo: true,
-        isActive: true,
-        referralCode: "FINADEMO1",
-      };
-      const [r] = await db.insert(businesses).values(demoBusinessValues).returning();
-      demoBizId = r.id;
-      results.demoBusiness = "created";
-    } else {
-      demoBizId = demoBiz[0].id;
-      await db.update(businesses).set({
-        isDemo: true, isActive: true, deletedAt: null,
-        accountRefId: demoBiz[0].accountRefId ?? demoAccountRefId,
-      }).where(eq(businesses.id, demoBizId));
-      results.demoBusiness = "existing";
-    }
-
-    const demoLocations = [
-      { name: "HQ / Main Branch", slug: "hq-main", isMain: true },
-      { name: "Malindi Branch", slug: "malindi", isMain: false },
-    ];
-    const existingLocs = await db.select().from(locations).where(and(eq(locations.businessId, demoBizId), isNull(locations.deletedAt)));
-    const locMap: Record<string, number> = {};
-    for (const loc of existingLocs) locMap[loc.name] = loc.id;
-    for (const loc of demoLocations) {
-      if (!locMap[loc.name]) {
-        const demoLocationValues: InsertLocation = {
-          businessId: demoBizId, name: loc.name, slug: loc.slug, isActive: true,
-        };
-        const [r] = await db.insert(locations).values(demoLocationValues).returning();
-        locMap[loc.name] = r.id;
-      }
-    }
-    results.locations = Object.keys(locMap);
-
-    const mainLocId = locMap["HQ / Main Branch"];
-    const malindiLocId = locMap["Malindi Branch"];
-    const demoAccounts: Array<Pick<InsertAccount, "name" | "type" | "locationId">> = [
-      { name: "Cash Drawer", type: "cash", locationId: mainLocId },
-      { name: "Wallet", type: "wallet", locationId: mainLocId },
-      { name: "Bank (KCB)", type: "bank_account", locationId: mainLocId },
-      { name: "Cash Drawer (Malindi)", type: "cash", locationId: malindiLocId },
-      { name: "Wallet (Malindi)", type: "wallet", locationId: malindiLocId },
-    ];
-    const existingAccts = await db.select().from(accounts)
-      .where(and(sql`${accounts.locationId} IN (${sql.join([mainLocId, malindiLocId].map(id => sql`${id}`), sql`, `)})`, isNull(accounts.deletedAt)));
-    const acctNames = new Set(existingAccts.map(a => `${a.name}-${a.locationId}`));
-    for (const acct of demoAccounts) {
-      const key = `${acct.name}-${acct.locationId}`;
-      if (!acctNames.has(key)) {
-        const demoAccountValues: InsertAccount = {
-          name: acct.name, type: acct.type, locationId: acct.locationId,
-          openingBalance: "50000.00", currentBalance: "50000.00", isActive: true,
-        };
-        await db.insert(accounts).values(demoAccountValues).returning();
-      }
-    }
-    results.accounts = "ensured";
-
-    if (demoBizId) {
-      const locs = await db.select({ id: locations.id }).from(locations).where(eq(locations.businessId, demoBizId)).limit(1);
-      const { seedAccountingData } = await import("../db/seed-accounting");
-      await seedAccountingData(demoBizId, locs[0]?.id).catch((err) =>
-        console.error("[seedDefaults] seedAccountingData failed", err)
-      );
-    }
-
-    const defaultUsers = [
-      { username: "owner", password: "finaflow2024", name: "Business Owner", role: "owner" as const },
-      { username: "admin", password: "finaflow2024", name: "System Admin", role: "admin" as const },
-      { username: "manager", password: "finaflow2024", name: "General Manager", role: "manager" as const },
-      { username: "cashier", password: "finaflow2024", name: "Front Desk Cashier", role: "employee" as const },
-      { username: "viewer", password: "finaflow2024", name: "View Only User", role: "viewer" as const },
-    ];
-
-    const createdUsers: string[] = [];
-    const updatedUsers: string[] = [];
-    for (const u of defaultUsers) {
-      const existing = await db.select().from(users).where(eq(users.username, u.username)).limit(1);
-      let userId: number;
-      if (existing.length === 0) {
-        const passwordHash = await hashPassword(u.password);
-        const demoUserValues: InsertUser = {
-          username: u.username, passwordHash, name: u.name, role: u.role, isActive: true,
-        };
-        const [r] = await db.insert(users).values(demoUserValues).returning();
-        userId = r.id;
-        createdUsers.push(u.username);
-      } else {
-        const passwordHash = await hashPassword(u.password);
-        await db.update(users).set({
-          passwordHash, name: u.name, role: u.role, isActive: true, deletedAt: null,
-        }).where(eq(users.id, existing[0].id));
-        userId = existing[0].id;
-        updatedUsers.push(u.username);
-      }
-
-      const junction = await db.select().from(userBusinesses)
-        .where(and(eq(userBusinesses.userId, userId), eq(userBusinesses.businessId, demoBizId)))
-        .limit(1);
-      if (junction.length === 0) {
-        const demoMembershipValues: InsertUserBusiness = {
-          userId, businessId: demoBizId, role: u.role, isActive: true,
-        };
-        await db.insert(userBusinesses).values(demoMembershipValues).returning();
-      } else {
-        await db.update(userBusinesses).set({ isActive: true, role: u.role })
-          .where(eq(userBusinesses.id, junction[0].id));
-      }
-      await db.update(users).set({
-        currentBusinessId: demoBizId,
-        accountId: "DEMO",
-        accountRefId: demoAccountRefId,
-      }).where(eq(users.id, userId));
-    }
-
-    results.users = { created: createdUsers, updated: updatedUsers };
-    results.message = `Demo ready. Account ID: DEMO. Default passwords: finaflow2024`;
-    return results;
-  }),
 
   migratePassword: publicQuery
     .input(z.object({
@@ -1103,12 +925,17 @@ export const localAuthRouter = createRouter({
       const user = await db.select().from(users).where(eq(users.id, claim.userId)).limit(1);
       if (!user[0]) throw new Error("User not found");
 
-      // Verify the old SHA-256 hash matches for rollback compatibility
-      const { createHash } = await import("node:crypto");
-      const computedSha256 = createHash("sha256").update(input.newPassword).digest("hex");
-      if (computedSha256 !== input.oldSha256Hash) {
-        // The user provided old SHA-256 doesn't match current password — that's OK
-        // if they're just migrating without verifying old hash
+      // The old password is proven by its SHA-256 hash matching the stored legacy hash.
+      const storedHash = user[0].passwordHash ?? "";
+      const hex = /^[a-f0-9]{64}$/i;
+      if (!hex.test(storedHash) || !hex.test(input.oldSha256Hash)) {
+        throw new Error("Old password is incorrect");
+      }
+      const { timingSafeEqual } = await import("node:crypto");
+      const expected = Buffer.from(storedHash, "hex");
+      const given = Buffer.from(input.oldSha256Hash, "hex");
+      if (expected.length !== given.length || !timingSafeEqual(expected, given)) {
+        throw new Error("Old password is incorrect");
       }
 
       const newHash = await hashPassword(input.newPassword);
@@ -1162,10 +989,10 @@ export const localAuthRouter = createRouter({
         return setAdminPassword(targetUserId, requestingUserId, input.newPassword, "Account administrator set password");
       }
 
-      if (targetUserId === requestingUserId && input.currentPassword) {
-        if (targetUser[0].passwordHash) {
-          const valid = await verifyPassword(input.currentPassword, targetUser[0].passwordHash);
-          if (!valid) throw new Error("Current password is incorrect");
+      if (targetUserId === requestingUserId) {
+        if (!input.currentPassword) throw new Error("Current password is required");
+        if (!targetUser[0].passwordHash || !(await verifyPassword(input.currentPassword, targetUser[0].passwordHash))) {
+          throw new Error("Current password is incorrect");
         }
       }
 
@@ -1283,8 +1110,10 @@ export const localAuthRouter = createRouter({
       if (refreshToken) {
         await db.update(refreshTokens).set({ isRevoked: true }).where(eq(refreshTokens.tokenHash, refreshToken));
       }
-      if (sessionId) {
-        await closeSessionById(db, parseInt(sessionId, 10));
+      const token = cookies["finaflow_token"] || ctx.req.headers.get("authorization")?.slice(7);
+      const claim = sessionId && token ? await verifyLocalToken(token) : null;
+      if (claim) {
+        await closeSessionById(db, parseInt(sessionId, 10), claim.userId);
       }
     } catch (err) {
       // Non-fatal: still clear the auth cookies so the user is logged out client-side.
@@ -1314,11 +1143,11 @@ export const localAuthRouter = createRouter({
   }),
 });
 
-async function closeSessionById(db: ReturnType<typeof getDb>, sessionId: number): Promise<void> {
+async function closeSessionById(db: ReturnType<typeof getDb>, sessionId: number, userId: number): Promise<void> {
   if (isNaN(sessionId)) return;
   try {
     const [row] = await db.select({ loginAt: userSessions.loginAt }).from(userSessions)
-      .where(eq(userSessions.id, sessionId)).limit(1);
+      .where(and(eq(userSessions.id, sessionId), eq(userSessions.userId, userId))).limit(1);
     if (row?.loginAt) {
       const duration = Math.floor((Date.now() - row.loginAt.getTime()) / 1000);
       await db.update(userSessions).set({

@@ -29,6 +29,7 @@ import {
 } from "@db/schema";
 import { payBill } from "./bill-payment";
 import crypto from "crypto";
+import { env } from "./env";
 
 const INTEGRATION_ALLOWED_ROLES = new Set([
   "manager",
@@ -1066,6 +1067,12 @@ export async function upsertUser(
   const db = getDb();
   assertAllowedIntegrationRole(input.role);
   const locationIds = input.locationIds ?? [];
+  const [business] = await db.select({ accountId: businesses.accountId, accountRefId: businesses.accountRefId })
+    .from(businesses).where(and(eq(businesses.id, businessId), isNull(businesses.deletedAt))).limit(1);
+  if (!business?.accountId) throw new Error("Business not found");
+  if (env.superAdminAccount && business.accountId === env.superAdminAccount) {
+    throw new Error("The platform account is protected");
+  }
 
   if (locationIds.length > 0) {
     const validLocations = await db
@@ -1091,19 +1098,23 @@ export async function upsertUser(
         .where(
           and(
             eq(userBusinesses.businessId, businessId),
+            eq(userBusinesses.isActive, true),
             eq(users.id, Number(input.externalId)),
+            eq(users.accountId, business.accountId),
             isNull(users.deletedAt),
           ),
         )
         .limit(1)
     : [];
+  if (input.externalId && !existing[0]) {
+    throw new Error("User not found in this business");
+  }
 
   if (existing[0]) {
     const [updated] = await db
       .update(users)
       .set({
         name: input.name,
-        email: input.email,
         phone: input.phone ?? existing[0].user.phone,
         role: input.role as any,
         isActive: input.isActive ?? true,
@@ -1147,6 +1158,8 @@ export async function upsertUser(
       username,
       passwordHash,
       role: input.role as any,
+      accountId: business.accountId,
+      accountRefId: business.accountRefId ?? null,
       isActive: input.isActive ?? true,
     })
     .returning();

@@ -18,6 +18,7 @@ import { API_SCOPES, MCP_SCOPES } from "./lib/api-scopes";
 import { env } from "./lib/env";
 import { getAdapter, listAdapters } from "./lib/integrations";
 import { disconnectSibling } from "./lib/integrations/connect-service";
+import { requireCurrentBusinessId } from "./lib/tenant-scope";
 
 function encryptSecret(secret: string | undefined | null): string | null {
   if (!secret) return null;
@@ -364,8 +365,7 @@ export const integrationsRouter = createRouter({
     }))
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
-      const businessId = ctx.user?.currentBusiness?.id ?? ctx.user?.currentBusinessId;
-      if (!businessId) throw new Error("No active business");
+      const businessId = await requireCurrentBusinessId(ctx.user);
       const rawKey = generateApiKey();
       const prefix = getKeyPrefix(rawKey);
       const keyHash = await hashApiKey(rawKey, env.bcryptRounds);
@@ -492,8 +492,13 @@ export const integrationsRouter = createRouter({
   // Webhook delivery log
   listDeliveries: webhooksManage
     .input(z.object({ webhookId: z.number(), limit: z.number().default(50) }))
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
       const db = getDb();
+      const businessId = ctx.user?.currentBusiness?.id ?? ctx.user?.currentBusinessId;
+      if (!businessId) throw new Error("No active business");
+      const [webhook] = await db.select({ id: webhooks.id }).from(webhooks)
+        .where(and(eq(webhooks.id, input.webhookId), eq(webhooks.businessId, businessId))).limit(1);
+      if (!webhook) throw new TRPCError({ code: "NOT_FOUND", message: "Webhook not found" });
       return db
         .select()
         .from(webhookDeliveries)

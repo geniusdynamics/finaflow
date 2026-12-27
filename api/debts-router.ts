@@ -3,6 +3,7 @@
 // ABOUTME: calculations use decimal.js; write operations require DEBTS_MANAGE permission.
 import { z } from "zod";
 import { createRouter, debtsView, debtsManage, getCurrentBusinessLocationIds, requireAuthorizedLocation, requireAuthorizedEntity } from "./middleware";
+import { requireOwnAccount } from "./lib/record-scope";
 import { getDb } from "./queries/connection";
 import { debts, locations, accounts } from "@db/schema";
 import { eq, and, isNull, desc, sql } from "drizzle-orm";
@@ -95,6 +96,8 @@ export const debtsRouter = createRouter({
       if (!locationRows[0]) throw new Error("Location not found");
       const businessId = locationRows[0].businessId!;
       const enteredBy = ctx.user?.id ?? 1;
+
+      await requireOwnAccount(ctx, input.destinationAccountId);
 
       // Validate destination account. Must be an operational cash/wallet/bank account,
       // not a system chart-of-accounts row.

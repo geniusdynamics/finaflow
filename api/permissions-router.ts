@@ -1,10 +1,11 @@
 import { z } from "zod";
-import { createRouter, authedQuery, userManage, getAuthorizedLocationIds, PERMISSIONS, loadRolePermissionsFromDb, invalidateRolePermissionCache, type Permission } from "./middleware";
+import { createRouter, adminProcedure, authedQuery, userManage, getAuthorizedLocationIds, requireAuthorizedLocation, requireBusinessPermission, PERMISSIONS, loadRolePermissionsFromDb, invalidateRolePermissionCache, type Permission } from "./middleware";
 import { getDb } from "./queries/connection";
 import { users, rolePermissions, userBusinesses, userLocations, businesses, auditLog } from "@db/schema";
 import { eq, and, isNull, sql, inArray, desc } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { logAudit, logCrossAccountAccess } from "./lib/audit";
+import { accountBusinessIds, assertCanAssignRole, assertUserInAccount } from "./lib/tenant-scope";
 import { applyUserLocationScope, computeScopeMode } from "./users-router";
 
 const HARD_DEFAULTS: Record<string, string[]> = {
@@ -176,8 +177,10 @@ export const permissionsRouter = createRouter({
           action: "updateUserRole",
           reason: "Cross-account user role update attempt blocked",
         });
-        throw new Error("User not found in this account");
+        throw new TRPCError({ code: "FORBIDDEN", message: "User not found in this account" });
       }
+      assertCanAssignRole(ctx.user!, targetUser[0].role, updates.role);
+      if (updates.locationId !== undefined) await requireAuthorizedLocation(ctx, updates.locationId);
       
       // Track what changed for audit logging
       const changes: Record<string, { from: unknown; to: unknown }> = {};
@@ -190,7 +193,11 @@ export const permissionsRouter = createRouter({
           // Update role in userBusinesses junction table for all active business assignments
           await tx.update(userBusinesses)
             .set({ role: updates.role })
-            .where(and(eq(userBusinesses.userId, userId), eq(userBusinesses.isActive, true)));
+            .where(and(
+              eq(userBusinesses.userId, userId),
+              eq(userBusinesses.isActive, true),
+              inArray(userBusinesses.businessId, accountBusinessIds(accountId)),
+            ));
         }
         
         // Handle locationId change (legacy single location)
@@ -263,7 +270,8 @@ export const permissionsRouter = createRouter({
    */
   getUserBusinessRole: authedQuery
     .input(z.object({ userId: z.number(), businessId: z.number() }))
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
+      await assertUserInAccount(ctx.user!, input.userId);
       const db = getDb();
       const [row] = await db.select({ role: userBusinesses.role })
         .from(userBusinesses)
@@ -290,6 +298,15 @@ export const permissionsRouter = createRouter({
       const db = getDb();
       const operatorId = ctx.user!.id;
       const { userId, businessId, role } = input;
+      // Both sides stay inside the caller's account.
+      const [business] = await db.select({ accountId: businesses.accountId }).from(businesses)
+        .where(and(eq(businesses.id, businessId), isNull(businesses.deletedAt))).limit(1);
+      if (!business || !ctx.user!.accountId || business.accountId !== ctx.user!.accountId) {
+        throw new TRPCError({ code: "FORBIDDEN", message: "Business not found in this account" });
+      }
+      await requireBusinessPermission(ctx.user!, businessId, PERMISSIONS.USERS_MANAGE);
+      const target = await assertUserInAccount(ctx.user!, userId);
+      assertCanAssignRole(ctx.user!, target.role, role);
 
       const [existing] = await db.select({ role: userBusinesses.role })
         .from(userBusinesses)
@@ -341,7 +358,8 @@ export const permissionsRouter = createRouter({
    */
   verifyRoleSync: authedQuery
     .input(z.object({ userId: z.number() }))
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
+      await assertUserInAccount(ctx.user!, input.userId);
       const db = getDb();
       const [user] = await db.select({ id: users.id, role: users.role, currentBusinessId: users.currentBusinessId })
         .from(users)
@@ -382,7 +400,8 @@ export const permissionsRouter = createRouter({
       userId: z.number(),
       limit: z.number().int().min(1).max(100).default(20),
     }))
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
+      await assertUserInAccount(ctx.user!, input.userId);
       const db = getDb();
       const rows = await db.select({
         id: auditLog.id,
@@ -457,7 +476,8 @@ export const permissionsRouter = createRouter({
     return { matrix, permissions: Object.values(PERMISSIONS), roles: allRoles };
   }),
 
-  createRoleTemplate: userManage
+  // Role templates are shared by every account.
+  createRoleTemplate: adminProcedure
     .input(z.object({
       roleKey: z.string().min(1).max(50),
       roleLabel: z.string().min(1).max(100),
@@ -483,7 +503,7 @@ export const permissionsRouter = createRouter({
       return { id: result.id, success: true };
     }),
 
-  updateRoleTemplate: userManage
+  updateRoleTemplate: adminProcedure
     .input(z.object({
       id: z.number(),
       roleLabel: z.string().optional(),

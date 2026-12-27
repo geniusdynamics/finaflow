@@ -53,12 +53,16 @@ export function Payroll() {
   const createEmployee = trpc.employees.create.useMutation({
     onSuccess: (data) => {
       setEmpOpen(false);
+      utils.employees.list.invalidate();
+      if (data.username === null) {
+        toast.success("Employee added without a login. Only the business's own account can create one.");
+        return;
+      }
       setCreatedEmployee({
         name: empForm.fullName,
         username: data.username,
-        initialPassword: data.initialPassword,
+        initialPassword: data.initialPassword ?? "",
       });
-      utils.employees.list.invalidate();
     },
     onError: (err) => toast.error(err.message),
   });

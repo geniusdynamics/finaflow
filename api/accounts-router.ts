@@ -10,6 +10,7 @@ import { toLocalDateKey } from "./lib/date-key";
 import { ensureSystemAccount } from "./lib/accounting-accounts";
 import { validateOperationalAccountClassification } from "./lib/accounting-validation";
 import { triggerCoaUpdated } from "./lib/webhook-triggers";
+import { ownAccountsFilter, requireOwnAccount } from "./lib/record-scope";
 import type { AccountType } from "@db/schema";
 
 type Db = ReturnType<typeof getDb>;
@@ -99,7 +100,7 @@ export const accountsRouter = createRouter({
     if (locIds.length === 0) return [];
     return db.select().from(accounts).where(
       and(
-        sql`(${sql.join(locIds.map(id => sql`${accounts.locationId} = ${id}`), sql` OR `)} OR ${isNull(accounts.locationId)})`,
+        await ownAccountsFilter(ctx),
         isNull(accounts.deletedAt),
         isNull(accounts.accountType)
       )
@@ -112,6 +113,7 @@ export const accountsRouter = createRouter({
       const db = getDb();
       await requireAuthorizedLocation(ctx, input.locationId);
       return db.select().from(accounts).where(and(
+        await ownAccountsFilter(ctx),
         sql`(${eq(accounts.locationId, input.locationId)} OR ${isNull(accounts.locationId)})`,
         isNull(accounts.deletedAt)
       ));
@@ -126,7 +128,7 @@ export const accountsRouter = createRouter({
 
     const operationalAccounts = await db.select().from(accounts).where(
       and(
-        sql`(${sql.join(locIds.map(id => sql`${accounts.locationId} = ${id}`), sql` OR `)} OR ${isNull(accounts.locationId)})`,
+        await ownAccountsFilter(ctx),
         isNull(accounts.deletedAt),
         isNull(accounts.accountType),
         eq(accounts.isActive, true),
@@ -490,16 +492,18 @@ export const accountsRouter = createRouter({
 
   delete: accountManage
     .input(z.object({ id: z.number() }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const db = getDb();
+      await requireOwnAccount(ctx, input.id);
       await db.update(accounts).set({ deletedAt: new Date() }).where(eq(accounts.id, input.id));
       return { success: true };
     }),
 
   ledger: accountQuery
     .input(z.object({ accountId: z.number(), limit: z.number().default(50) }))
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
       const db = getDb();
+      await requireOwnAccount(ctx, input.accountId);
       return db.select().from(ledgerEntries).where(
         and(eq(ledgerEntries.accountId, input.accountId), isNull(ledgerEntries.deletedAt))
       ).orderBy(desc(ledgerEntries.createdAt)).limit(input.limit);
@@ -533,7 +537,7 @@ export const accountsRouter = createRouter({
         .from(accounts)
         .where(
           and(
-            sql`(${sql.join(locIds.map((id) => sql`${accounts.locationId} = ${id}`), sql` OR `)} OR ${isNull(accounts.locationId)})`,
+            await ownAccountsFilter(ctx),
             isNull(accounts.deletedAt),
             isNull(accounts.accountType)
           )

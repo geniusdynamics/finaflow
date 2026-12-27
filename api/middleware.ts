@@ -4,13 +4,13 @@ import { TRPCError, initTRPC } from "@trpc/server";
 import { ZodError } from "zod";
 import SuperJSON from "superjson";
 import { getDb } from "./queries/connection";
-import { businesses, locations, users, userBusinesses, userLocations, appSettings, rolePermissions, type Business } from "@db/schema";
+import { businesses, locations, users, userBusinesses, userLocations, appSettings, rolePermissions, partnerAllocations, type Business } from "@db/schema";
 import { eq, and, sql, isNull, type AnyColumn, type AnyTable } from "drizzle-orm";
 import type { RightsProfile } from "./lib/partner-allocations";
 import type { ResolvedApiKey } from "./lib/api-key-auth";
 import { hasScope } from "./lib/api-scopes";
 import type { ApiScope } from "./lib/api-scopes";
-import { env } from "./lib/env";
+import { assertBusinessMember, isPlatformAdmin } from "./lib/tenant-scope";
 import { getAccountAccess, assertBusinessOperational, billingHoldError } from "./lib/account-access";
 
 export const ErrorMessages = {
@@ -388,6 +388,29 @@ export function requireAnyPermission(permissions: Permission[]) {
   });
 }
 
+/**
+ * For procedures that name a business other than the current one: the caller
+ * needs an active membership there, and the permission from that membership.
+ * A partner allocation for that business decides the rights instead.
+ */
+export async function requireBusinessPermission(user: TrpcUser, businessId: number, permission: Permission) {
+  const membership = await assertBusinessMember(user, businessId);
+  await loadRolePermissionsFromDb();
+  const [allocation] = await getDb().select({ profile: partnerAllocations.rightsProfile }).from(partnerAllocations)
+    .where(and(
+      eq(partnerAllocations.partnerUserId, user.id),
+      eq(partnerAllocations.ownerBusinessId, businessId),
+      eq(partnerAllocations.status, "active"),
+      isNull(partnerAllocations.deletedAt),
+    )).limit(1);
+  const effective: string[] = allocation
+    ? clampPermissionsForAllocation(getRolePermissionsWithCache(user.role), allocation.profile)
+    : getRolePermissionsWithCache(membership.role ?? user.role);
+  if (!effective.includes(permission)) {
+    throw new TRPCError({ code: "FORBIDDEN", message: ErrorMessages.insufficientRole });
+  }
+}
+
 // Tier enforcement middleware
 export const requireTier = (feature: string) => t.middleware(async (opts) => {
   const user = opts.ctx.user;
@@ -529,18 +552,14 @@ const requireOwner = t.middleware(async (opts) => {
 });
 export const ownerQuery = baseProcedure.use(requireOwner);
 
-// Super-admin middleware: grants access to users whose accountId matches SUPER_ADMIN_ACCOUNT env var.
+// Super-admin middleware: an owner or admin of the SUPER_ADMIN_ACCOUNT account.
 // Returns 404 (NOT_FOUND) instead of 403 so the route stays hidden from non-admins.
 const requireSuperAdmin = t.middleware(async (opts) => {
   const user = opts.ctx.user;
   if (!user) {
     throw new TRPCError({ code: "UNAUTHORIZED", message: ErrorMessages.authRequired });
   }
-  if (!env.superAdminAccount) {
-    throw new TRPCError({ code: "NOT_FOUND", message: "Not found" });
-  }
-  const userAccount = user.accountId;
-  if (userAccount !== env.superAdminAccount) {
+  if (!isPlatformAdmin(user)) {
     throw new TRPCError({ code: "NOT_FOUND", message: "Not found" });
   }
   return opts.next({ ctx: { ...opts.ctx, user } });

@@ -159,6 +159,10 @@ export class SasapayProvider extends BaseWalletProvider {
 
   async processWebhook(payload: WalletWebhookPayload): Promise<WalletWebhookResult> {
     try {
+      // An HMAC with an empty key can be computed by anyone.
+      if (!this.apiSecret) {
+        return { processed: false, error: "Sasapay webhooks are not configured" };
+      }
       const signature = payload.headers?.["x-sasapay-signature"] ?? payload.headers?.["x-signature"];
       if (!signature) {
         return { processed: false, error: "Missing Sasapay webhook signature" };
@@ -166,7 +170,7 @@ export class SasapayProvider extends BaseWalletProvider {
 
       const expectedSignature = this.computeHmac(payload.rawBody);
       if (signature !== expectedSignature) {
-        this.logError("processWebhook", new Error("Invalid HMAC signature"), { received: signature, expected: expectedSignature });
+        this.logError("processWebhook", new Error("Invalid HMAC signature"), { received: signature });
         return { processed: false, error: "Invalid webhook signature" };
       }
 

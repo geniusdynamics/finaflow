@@ -11,6 +11,8 @@ import { getExpenseAccountSubType } from "./lib/accounting-maps";
 import { payBill } from "./lib/bill-payment";
 import { reverseLedgerEntriesForTransaction } from "./lib/accounting-reversal";
 import { triggerExpenseCreated } from "./lib/webhook-triggers";
+import { TRPCError } from "@trpc/server";
+import { getMembership, requireCurrentBusiness, requireOwnAccount, requireUsableCategory } from "./lib/record-scope";
 
 export const expenseItemInputSchema = z.object({
   itemName: z.string().min(1),
@@ -64,6 +66,15 @@ export const updateExpenseInputSchema = z.object({
   expenseDate: optionalNotFutureDateString("Expense date"),
   paymentMethod: z.enum(["cash", "wallet", "bank_transfer", "card"]).optional(),
 });
+
+/** Shared legacy categories (no business) cannot be changed by any one business. */
+async function requireOwnCategory(businessId: number, categoryId: number) {
+  const [category] = await getDb().select().from(expenseCategories).where(
+    and(eq(expenseCategories.id, categoryId), eq(expenseCategories.businessId, businessId), isNull(expenseCategories.deletedAt))
+  ).limit(1);
+  if (!category) throw new TRPCError({ code: "NOT_FOUND", message: "Category not found in this business" });
+  return category;
+}
 
 export const expensesRouter = createRouter({
   categories: expenseViewOrCreate.query(async ({ ctx }) => {
@@ -179,12 +190,9 @@ export const expensesRouter = createRouter({
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const userId = (ctx as any).user?.id ?? 1;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const businessId = (ctx as any).user?.currentBusiness?.id ?? (ctx as any).user?.currentBusinessId;
+      const businessId = await requireCurrentBusiness(ctx);
       const { id, ...updates } = input;
-      
-      const existing = await db.select().from(expenseCategories).where(
-        and(eq(expenseCategories.id, id), isNull(expenseCategories.deletedAt))
-      ).limit(1);
+      const existing = [await requireOwnCategory(businessId, id)];
 
       const normalizedUpdates: Record<string, unknown> = { ...updates };
       if (businessId && updates.defaultAccountId === undefined) {
@@ -225,7 +233,8 @@ export const expensesRouter = createRouter({
         };
       }
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      await db.update(expenseCategories).set(normalizedUpdates as any).where(eq(expenseCategories.id, id));
+      await db.update(expenseCategories).set(normalizedUpdates as any)
+        .where(and(eq(expenseCategories.id, id), eq(expenseCategories.businessId, businessId)));
       
       if (Object.keys(auditDetails).length > 0) {
         await logAudit({
@@ -243,9 +252,12 @@ export const expensesRouter = createRouter({
 
   deleteCategory: expenseCategoriesManage
     .input(z.object({ id: z.number() }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const db = getDb();
-      await db.update(expenseCategories).set({ deletedAt: new Date() }).where(eq(expenseCategories.id, input.id));
+      const businessId = await requireCurrentBusiness(ctx);
+      await requireOwnCategory(businessId, input.id);
+      await db.update(expenseCategories).set({ deletedAt: new Date() })
+        .where(and(eq(expenseCategories.id, input.id), eq(expenseCategories.businessId, businessId)));
       return { success: true };
     }),
 
@@ -290,7 +302,7 @@ export const expensesRouter = createRouter({
       // ABOUTME: - Accounts whose locationId matches the expense location are valid
       // ABOUTME: - Admins and owners can use any account across any branch
       if (input.accountId) {
-        const acct = await requireAuthorizedEntity(ctx, accounts, input.accountId);
+        const acct = await requireOwnAccount(ctx, input.accountId);
         const userRole = ctx.user?.role;
         const canCrossBranch = userRole === "admin" || userRole === "owner";
         if (acct.locationId !== null && acct.locationId !== input.locationId && !canCrossBranch) {
@@ -300,6 +312,13 @@ export const expensesRouter = createRouter({
       
       if (input.supplierId) {
         await requireAuthorizedBusinessEntity(ctx, suppliers, input.supplierId);
+      }
+      await requireUsableCategory(ctx, input.categoryId);
+      for (const item of input.items ?? []) await requireUsableCategory(ctx, item.categoryId);
+      if (input.billId) await requireAuthorizedEntity(ctx, bills, input.billId);
+      if (input.assetAccountId) await requireOwnAccount(ctx, input.assetAccountId);
+      if (input.reimbursedTo && !(await getMembership(input.reimbursedTo, await requireCurrentBusiness(ctx)))) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "User not found in this business" });
       }
 
       const [location] = await db.select().from(locations).where(eq(locations.id, input.locationId)).limit(1);
@@ -353,7 +372,7 @@ export const expensesRouter = createRouter({
           if (!accts[0]) {
             accts = await tx.select().from(accounts).where(
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              and(isNull(accounts.locationId), inArray(accounts.type, typeValues as any[]), isNull(accounts.deletedAt))
+              and(isNull(accounts.locationId), eq(accounts.businessId, businessId), inArray(accounts.type, typeValues as any[]), isNull(accounts.deletedAt))
             ).limit(1);
           }
           if (accts[0]) accountId = accts[0].id;
@@ -513,6 +532,7 @@ export const expensesRouter = createRouter({
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
       await requireAuthorizedEntity(ctx, expenses, input.id);
+      if (input.categoryId !== undefined) await requireUsableCategory(ctx, input.categoryId);
       const { id, ...rawUpdates } = input;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const updates: any = { ...rawUpdates };
@@ -615,8 +635,12 @@ await reverseLedgerEntriesForTransaction({
 
   deleteAttachment: expenseManage
     .input(z.object({ id: z.number() }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const db = getDb();
+      const [attachment] = await db.select({ recordType: attachments.recordType, recordId: attachments.recordId })
+        .from(attachments).where(eq(attachments.id, input.id)).limit(1);
+      if (attachment?.recordType !== "expense") throw new TRPCError({ code: "NOT_FOUND", message: "Attachment not found" });
+      await requireAuthorizedEntity(ctx, expenses, attachment.recordId);
       await db.delete(attachments).where(eq(attachments.id, input.id));
       return { success: true };
     }),
@@ -632,6 +656,10 @@ await reverseLedgerEntriesForTransaction({
       if (input.locationId) {
         await requireAuthorizedLocation(ctx, input.locationId);
         conditions.push(eq(expenses.locationId, input.locationId));
+      } else {
+        const locIds = await getCurrentBusinessLocationIds(ctx);
+        if (locIds.length === 0) return [];
+        conditions.push(inArray(expenses.locationId, locIds));
       }
       const offset = (input.page - 1) * input.pageSize;
       const result = await db.select().from(expenses)

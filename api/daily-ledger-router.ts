@@ -1,7 +1,8 @@
 // ABOUTME: Backward-compatible daily ledger proxy that queries the new mobile_wallet_daily_ledger table.
 // ABOUTME: All queries filter by provider='mpesa' and map fields to the legacy format.
 import { z } from "zod";
-import { createRouter, mpesaQuery, getCurrentBusinessLocationIds } from "./middleware";
+import { createRouter, mpesaQuery, getCurrentBusinessLocationIds, requireAuthorizedLocation } from "./middleware";
+import { requireOwnAccount } from "./lib/record-scope";
 import { getDb } from "./queries/connection";
 import { mobileWalletDailyLedger, mobileWalletTransactions } from "@db/schema";
 import { eq, and, isNull, sql } from "drizzle-orm";
@@ -34,12 +35,12 @@ export const dailyLedgerRouter = createRouter({
       const db = getDb();
       const conditions = [eq(mobileWalletDailyLedger.provider, "mpesa"), isNull(mobileWalletDailyLedger.deletedAt)];
       if (input?.locationId) {
+        await requireAuthorizedLocation(ctx, input.locationId);
         conditions.push(eq(mobileWalletDailyLedger.locationId, input.locationId));
       } else {
         const locIds = await getCurrentBusinessLocationIds(ctx);
-        if (locIds.length > 0) {
-          conditions.push(sql`${mobileWalletDailyLedger.locationId} IN (${sql.join(locIds.map(id => sql`${id}`), sql`, `)})`);
-        }
+        if (locIds.length === 0) return [];
+        conditions.push(sql`${mobileWalletDailyLedger.locationId} IN (${sql.join(locIds.map(id => sql`${id}`), sql`, `)})`);
       }
       if (input?.accountId) conditions.push(eq(mobileWalletDailyLedger.accountId, input.accountId));
       if (input?.dateFrom && input?.dateTo) {
@@ -62,6 +63,8 @@ export const dailyLedgerRouter = createRouter({
       const db = getDb();
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const userId = (ctx as any).user?.id ?? 1;
+      await requireAuthorizedLocation(ctx, input.locationId);
+      await requireOwnAccount(ctx, input.accountId);
 
       const conditions = [
         eq(mobileWalletTransactions.locationId, input.locationId),

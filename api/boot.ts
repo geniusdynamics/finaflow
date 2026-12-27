@@ -434,15 +434,26 @@ if (process.env.NODE_ENV !== "production") {
   });
 }
 
+/** Procedure paths called by a tRPC request: /api/trpc/a.b,c.d or /api/trpc/a.b?input=... */
+function trpcPathsFromUrl(path: string): string[] {
+  const prefix = "/api/trpc/";
+  if (!path.startsWith(prefix)) return [];
+  try {
+    return decodeURIComponent(path.slice(prefix.length)).split(",").map((name) => name.trim()).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
 async function trpcRateLimiter(c: any, next: any) {
-  if (c.req.method === "POST" && c.req.path.startsWith("/api/trpc")) {
-    try {
-      const body = await c.req.raw
-        .clone()
-        .json()
-        .catch(() => null);
-      if (body && typeof body === "object") {
-        const paths = new Set<string>();
+  if (c.req.path.startsWith("/api/trpc")) {
+    const paths = new Set<string>(trpcPathsFromUrl(c.req.path));
+    if (c.req.method === "POST") {
+      try {
+        const body = await c.req.raw
+          .clone()
+          .json()
+          .catch(() => null);
         const walk = (obj: any) => {
           if (!obj || typeof obj !== "object") return;
           if (obj.path && typeof obj.path === "string") paths.add(obj.path);
@@ -451,30 +462,30 @@ async function trpcRateLimiter(c: any, next: any) {
           }
         };
         walk(body);
-        if (paths.has("localAuth.login") || paths.has("localAuth.register")) {
-          return loginLimiter(c, next);
-        }
-        if (paths.has("localAuth.lookupAccount")) {
-          return lookupAccountLimiter(c, next);
-        }
-        const subscriptionWrites = [
-          "subscriptions.create",
-          "subscriptions.update",
-          "subscriptions.delete",
-          "subscriptions.clone",
-          "subscriptions.pause",
-          "subscriptions.resume",
-          "subscriptions.cancel",
-          "subscriptions.renew",
-          "subscriptions.recordPayment",
-          "subscriptions.confirmPayment",
-        ];
-        if (subscriptionWrites.some((p) => paths.has(p))) {
-          return subscriptionWriteLimiter(c, next);
-        }
+      } catch {
+        // body parse failed, use the URL only
       }
-    } catch {
-      // body parse failed, fall through to general limiter
+    }
+    if (paths.has("localAuth.login") || paths.has("localAuth.register")) {
+      return loginLimiter(c, next);
+    }
+    if (paths.has("localAuth.lookupAccount")) {
+      return lookupAccountLimiter(c, next);
+    }
+    const subscriptionWrites = [
+      "subscriptions.create",
+      "subscriptions.update",
+      "subscriptions.delete",
+      "subscriptions.clone",
+      "subscriptions.pause",
+      "subscriptions.resume",
+      "subscriptions.cancel",
+      "subscriptions.renew",
+      "subscriptions.recordPayment",
+      "subscriptions.confirmPayment",
+    ];
+    if (subscriptionWrites.some((p) => paths.has(p))) {
+      return subscriptionWriteLimiter(c, next);
     }
   }
   return next();
@@ -524,12 +535,12 @@ app.post("/api/connect/complete", connectLimiter, async (c) => {
       return c.json({ error: "initiatorApiUrl required" }, 400);
     }
     const result = await completeReverseConnection({
+      sessionPublicId: String(body.sessionPublicId ?? ""),
       businessId,
       targetSystem: String(body.initiatorSystem),
       targetUrl: String(body.initiatorApiUrl),
       apiKey: String(body.initiatorApiKey ?? ""),
       webhookSecret: String(body.webhookSecret ?? ""),
-      scopes: Array.isArray(body.scopes) ? body.scopes : undefined,
       targetBusinessId: targetBusinessId && Number.isFinite(targetBusinessId) ? targetBusinessId : null,
       targetBusinessName: body.initiatorBusinessName ? String(body.initiatorBusinessName) : null,
     });

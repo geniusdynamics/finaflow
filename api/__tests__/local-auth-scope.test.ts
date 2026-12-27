@@ -139,7 +139,6 @@ describe("Local Auth - Account/Business Scope Separation", () => {
   afterEach(async () => {
     vi.restoreAllMocks();
     await cleanupAccount(testAccountId, baseSignup.email, baseSignup.username);
-    await cleanupAccount("DEMO");
   });
 
   it("registers and creates both customer_accounts and accountRefId on user/business", async () => {
@@ -264,7 +263,7 @@ describe("Local Auth - Account/Business Scope Separation", () => {
     expect(result.message).toContain("at least 2 characters");
   });
 
-  it("looks up account and returns associated users", async () => {
+  it("looks up an account without listing its users", async () => {
     const { caller: regCaller } = getRegisterCaller();
     await regCaller.localAuth.register(baseSignup);
 
@@ -273,8 +272,8 @@ describe("Local Auth - Account/Business Scope Separation", () => {
 
     expect(result.business).toBeTruthy();
     expect(result.business.accountId).toBe(testAccountId);
-    expect(result.users.length).toBeGreaterThanOrEqual(1);
-    expect(result.users[0].username).toBe(baseSignup.username);
+    expect(Object.keys(result)).toEqual(["business"]);
+    expect(Object.keys(result.business).sort()).toEqual(["accountId", "id", "name"]);
   });
 
   it("fails lookup for non-existent account", async () => {
@@ -351,41 +350,4 @@ describe("Local Auth - Account/Business Scope Separation", () => {
     expect(meResult!.businessIds.length).toBeGreaterThanOrEqual(1);
   });
 
-  it("seedDefaults creates working demo account with accountRefId", async () => {
-    const caller = createCaller();
-    const result = await caller.localAuth.seedDefaults();
-    expect(result.customerAccount).toBeTruthy();
-    expect(result.demoBusiness).toBeTruthy();
-    expect(result.users).toBeTruthy();
-    expect(result.message).toContain("Demo ready");
-
-    const db = getDb();
-
-    const caRows = await db.select().from(customerAccounts)
-      .where(and(eq(customerAccounts.accountId, "DEMO"), isNull(customerAccounts.deletedAt)));
-    expect(caRows.length).toBeGreaterThanOrEqual(1);
-
-    const bizRows = await db.select().from(businesses)
-      .where(and(eq(businesses.accountId, "DEMO"), isNull(businesses.deletedAt)));
-    expect(bizRows.length).toBeGreaterThanOrEqual(1);
-    expect(bizRows[0].accountRefId).toBe(caRows[0].id);
-
-    const demoUsers = await db.select().from(users)
-      .where(and(eq(users.accountId, "DEMO"), isNull(users.deletedAt)));
-    expect(demoUsers.length).toBeGreaterThanOrEqual(5);
-
-    for (const u of demoUsers) {
-      expect(u.accountRefId).toBe(caRows[0].id);
-    }
-
-    const { caller: loginCaller } = getLoginCaller();
-    const loginResult = await loginCaller.localAuth.login({
-      accountId: "DEMO",
-      username: "owner",
-      password: "finaflow2024",
-    });
-    expect(loginResult.user.accountId).toBe("DEMO");
-    expect(loginResult.user.accountRefId).toBe(caRows[0].id);
-    expect(loginResult.token).toBeTruthy();
-  });
 });

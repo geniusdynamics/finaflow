@@ -1,19 +1,18 @@
 /**
- * Seed Demo Environment - creates demo business with pre-loaded data
- * Run: node db/seed-demo.cjs
+ * Seed Demo Environment - populate the existing local demo business
+ * Run: npm run seed:demo, then node db/seed-demo.cjs
  */
 const { Pool } = require("pg");
 require("dotenv").config();
 const { buildDemoReportingSeedPlan } = require("./seed-demo-plan.cjs");
 
+if (process.env.NODE_ENV === "production") {
+  console.error("[seed-demo] Demo seeding does not run in production");
+  process.exit(1);
+}
+
 const uri = process.env.DATABASE_URL;
 if (!uri) { console.error("DATABASE_URL not set"); process.exit(1); }
-
-async function hashPassword(password) {
-  const crypto = require("crypto");
-  const secret = process.env.APP_SECRET || "finaflow-local-auth-secret-key-2025";
-  return crypto.createHash("sha256").update(password + secret).digest("hex");
-}
 
 function requiredId(map, key, label) {
   const value = map[key];
@@ -39,21 +38,24 @@ async function run() {
   await conn.query("BEGIN");
 
   try {
-    // 1. Create DEMO business if not exists
-    const { rows: existingDemo } = await conn.query("SELECT id FROM businesses WHERE \"accountId\" = 'DEMO' AND \"deletedAt\" IS NULL");
-    let demoBizId;
-    if (existingDemo.length === 0) {
-      const { rows } = await conn.query(
-        `INSERT INTO businesses ("accountId", name, slug, plan, "maxBranches", "maxUsers", "isDemo", "isActive", "referralCode", "createdAt", "updatedAt") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), NOW()) RETURNING id`,
-        ["DEMO", "Finaflow Demo Restaurant", "finaflow-demo", "pro", 99, 99, true, true, "FINADEMO1"]
-      );
-      demoBizId = rows[0].id;
-      console.log(`[seed-demo] Created DEMO business (id=${demoBizId})`);
-    } else {
-      demoBizId = existingDemo[0].id;
-      await conn.query("UPDATE businesses SET \"isDemo\" = true, \"isActive\" = true, \"deletedAt\" = NULL WHERE id = $1", [demoBizId]);
-      console.log(`[seed-demo] Using existing DEMO business (id=${demoBizId})`);
+    // Only the account seeder may provision a demo business and its owner.
+    const { rows: demo } = await conn.query(`
+      SELECT b.id, u.id AS owner
+        FROM customer_accounts a
+        JOIN businesses b ON b."accountRefId" = a.id AND b."accountId" = a."accountId"
+        JOIN users u ON u."accountRefId" = a.id AND u."accountId" = a."accountId" AND u."currentBusinessId" = b.id
+        JOIN user_businesses m ON m."userId" = u.id AND m."businessId" = b.id
+       WHERE a."accountId" = 'DEMO' AND a."deletedAt" IS NULL AND a."isActive"
+         AND b."isDemo" AND b."isActive" AND b."deletedAt" IS NULL
+         AND u.username = 'owner' AND u."deletedAt" IS NULL AND u."isActive"
+         AND m."isActive" AND m.role = 'owner'
+         AND NOT EXISTS (SELECT 1 FROM user_businesses other WHERE other."userId" = u.id AND other."businessId" <> b.id)
+    `);
+    if (demo.length !== 1) {
+      throw new Error("Expected a dedicated DEMO business and owner. Run `npm run seed:demo` first.");
     }
+    const demoBizId = demo[0].id;
+    const userIds = { owner: demo[0].owner };
 
     // 2. Create demo locations
     const locs = [
@@ -115,7 +117,7 @@ async function run() {
     }
 
     // 4. Create expense accounts
-    const { rows: expenseAccountRows } = await conn.query('SELECT id FROM accounts WHERE name = $1 LIMIT 1', ["Operating Expenses"]);
+    const { rows: expenseAccountRows } = await conn.query('SELECT id FROM accounts WHERE name = $1 AND "businessId" = $2 AND "deletedAt" IS NULL LIMIT 1', ["Operating Expenses", demoBizId]);
     let expenseAccountId = expenseAccountRows.length > 0 ? expenseAccountRows[0].id : null;
     if (!expenseAccountId) {
       const { rows } = await conn.query(
@@ -128,7 +130,7 @@ async function run() {
 
     // 5. Create revenue account
     let revenueAccountId;
-    const { rows: revenueAccountRows } = await conn.query('SELECT id FROM accounts WHERE name = $1 LIMIT 1', ["Sales Revenue"]);
+    const { rows: revenueAccountRows } = await conn.query('SELECT id FROM accounts WHERE name = $1 AND "businessId" = $2 AND "deletedAt" IS NULL LIMIT 1', ["Sales Revenue", demoBizId]);
     revenueAccountId = revenueAccountRows.length > 0 ? revenueAccountRows[0].id : null;
     if (!revenueAccountId) {
       const { rows } = await conn.query(
@@ -137,52 +139,6 @@ async function run() {
       );
       revenueAccountId = rows[0].id;
       console.log(`[seed-demo] Created revenue account: Sales Revenue (id=${revenueAccountId})`);
-    }
-
-    // 6. Create default users linked to DEMO
-    const defaultUsers = [
-      { username: "owner", password: "finaflow2024", name: "Business Owner", role: "owner" },
-      { username: "admin", password: "finaflow2024", name: "System Admin", role: "admin" },
-      { username: "manager", password: "finaflow2024", name: "General Manager", role: "manager" },
-      { username: "cashier", password: "finaflow2024", name: "Front Desk Cashier", role: "employee" },
-      { username: "viewer", password: "finaflow2024", name: "View Only User", role: "viewer" },
-    ];
-    const userIds = {};
-
-    for (const u of defaultUsers) {
-      const { rows: existing } = await conn.query("SELECT id, \"currentBusinessId\" FROM users WHERE username = $1", [u.username]);
-      let userId;
-      const pwdHash = await hashPassword(u.password);
-      if (existing.length === 0) {
-        const { rows } = await conn.query(
-          `INSERT INTO users (username, "passwordHash", name, role, "userType", "isActive", "currentBusinessId", "createdAt") VALUES ($1, $2, $3, $4, $5, $6, $7, NOW()) RETURNING id`,
-          [u.username, pwdHash, u.name, u.role, "standard", true, demoBizId]
-        );
-        userId = rows[0].id;
-        console.log(`[seed-demo] Created user: ${u.username} (id=${userId})`);
-      } else {
-        userId = existing[0].id;
-        await conn.query(
-          `UPDATE users SET "passwordHash" = $1, name = $2, role = $3, "isActive" = true, "deletedAt" = NULL WHERE id = $4`,
-          [pwdHash, u.name, u.role, userId]
-        );
-        console.log(`[seed-demo] Updated user: ${u.username} (id=${userId})`);
-      }
-      userIds[u.username] = userId;
-
-      // Link to demo business
-      const { rows: junction } = await conn.query(
-        "SELECT id FROM user_businesses WHERE \"userId\" = $1 AND \"businessId\" = $2",
-        [userId, demoBizId]
-      );
-      if (junction.length === 0) {
-        await conn.query(
-          "INSERT INTO user_businesses (\"userId\", \"businessId\", role, \"isActive\", \"createdAt\") VALUES ($1, $2, $3, $4, NOW())",
-          [userId, demoBizId, u.role, true]
-        );
-      }
-
-      await conn.query("UPDATE users SET \"currentBusinessId\" = $1 WHERE id = $2", [demoBizId, userId]);
     }
 
     // 7. Create expense categories
@@ -196,7 +152,7 @@ async function run() {
     ];
     const categoryIdMap = {};
     for (const cat of categories) {
-      const { rows: existing } = await conn.query("SELECT id FROM expense_categories WHERE name = $1 AND \"deletedAt\" IS NULL", [cat.name]);
+      const { rows: existing } = await conn.query('SELECT id FROM expense_categories WHERE name = $1 AND "businessId" = $2 AND "deletedAt" IS NULL', [cat.name, demoBizId]);
       if (existing.length === 0) {
         const { rows } = await conn.query(
           `INSERT INTO expense_categories ("businessId", name, color, "defaultAccountId", "accountingClass", "isActive", "createdAt") VALUES ($1, $2, $3, $4, $5, $6, NOW()) RETURNING id`,
@@ -218,7 +174,7 @@ async function run() {
     ];
     const supplierIdMap = {};
     for (const supplier of suppliers) {
-      const { rows: existing } = await conn.query('SELECT id FROM suppliers WHERE name = $1 AND "deletedAt" IS NULL', [supplier.name]);
+      const { rows: existing } = await conn.query('SELECT id FROM suppliers WHERE name = $1 AND "businessId" = $2 AND "deletedAt" IS NULL', [supplier.name, demoBizId]);
       if (existing.length === 0) {
         const { rows } = await conn.query(
           `INSERT INTO suppliers ("businessId", name, phone, email, "contactPerson", "paymentTermsDays", notes, "createdAt", "updatedAt") VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW()) RETURNING id`,
@@ -300,8 +256,8 @@ async function run() {
     const employeeIdMap = {};
     for (const emp of employees) {
       const { rows: existing } = await conn.query(
-        'SELECT id FROM employees WHERE "fullName" = $1 AND "phone" = $2 AND "deletedAt" IS NULL',
-        [emp.fullName, emp.phone]
+        'SELECT id FROM employees WHERE "fullName" = $1 AND "phone" = $2 AND "locationId" = $3 AND "deletedAt" IS NULL',
+        [emp.fullName, emp.phone, mainLocId]
       );
       if (existing.length === 0) {
         const { rows } = await conn.query(
@@ -649,12 +605,6 @@ async function run() {
 
     console.log("\n[seed-demo] === DONE ===");
     console.log("Demo Account ID: DEMO");
-    console.log("Logins:");
-    console.log("  owner / finaflow2024");
-    console.log("  admin / finaflow2024");
-    console.log("  manager / finaflow2024");
-    console.log("  cashier / finaflow2024");
-    console.log("  viewer / finaflow2024");
   } catch (error) {
     await conn.query("ROLLBACK");
     throw error;

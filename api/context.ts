@@ -121,21 +121,26 @@ async function buildUserContext(user: User): Promise<TrpcContext["user"]> {
   const junctions = await db.select().from(userBusinesses)
     .where(and(eq(userBusinesses.userId, user.id), eq(userBusinesses.isActive, true)));
   const bizIds = junctions.map(j => j.businessId);
+  // Only a business with an active membership counts; the saved choice is kept while valid.
   let currentBusiness: typeof businesses.$inferSelect | null = null;
-  if (user.currentBusinessId) {
+  const wantedId = user.currentBusinessId ?? bizIds[0] ?? null;
+  if (wantedId && bizIds.includes(wantedId)) {
     const biz = await db.select().from(businesses)
-      .where(and(eq(businesses.id, user.currentBusinessId), isNull(businesses.deletedAt))).limit(1);
-    currentBusiness = biz[0] ?? null;
-  } else if (bizIds.length > 0) {
-    const biz = await db.select().from(businesses)
-      .where(and(eq(businesses.id, bizIds[0]), isNull(businesses.deletedAt))).limit(1);
+      .where(and(eq(businesses.id, wantedId), isNull(businesses.deletedAt))).limit(1);
     currentBusiness = biz[0] ?? null;
   }
-  const allocationAccess = await resolveAllocationAccess(user.id, currentBusiness?.id ?? null);
+  if (currentBusiness && currentBusiness.id !== user.currentBusinessId) {
+    await db.update(users).set({ currentBusinessId: currentBusiness.id }).where(eq(users.id, user.id));
+  } else if (!currentBusiness && user.currentBusinessId) {
+    await db.update(users).set({ currentBusinessId: null }).where(eq(users.id, user.id));
+  }
+  const currentBusinessId = currentBusiness?.id ?? null;
+  const allocationAccess = await resolveAllocationAccess(user.id, currentBusinessId);
   const assignedLocationIds = await loadAssignedLocationIds(user.id);
-  const enforceUserLocation = await loadEnforceUserLocation(currentBusiness?.id ?? null);
+  const enforceUserLocation = await loadEnforceUserLocation(currentBusinessId);
   return {
     ...user,
+    currentBusinessId,
     currentBusiness,
     businessIds: bizIds,
     assignedLocationIds,

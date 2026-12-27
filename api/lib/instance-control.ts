@@ -1,5 +1,6 @@
 // ABOUTME: Serves the machine-to-machine instance control operations used by FinaBill.
 // ABOUTME: Reuses the audited admin support primitives while writing instance_control audit rows.
+import packageJson from "../../package.json";
 import { TRPCError } from "@trpc/server";
 import { and, desc, eq, ilike, inArray, isNull, or, sql } from "drizzle-orm";
 import { getDb } from "../queries/connection";
@@ -11,8 +12,8 @@ import {
   lockedAccount,
 } from "../admin-support-router";
 
-/** Version reported by GET /api/v1/instance/health (kept in step with package.json). */
-export const FINAFLOW_VERSION = "1.8.0";
+/** Version reported by GET /api/v1/instance/health, from package.json. */
+export const FINAFLOW_VERSION: string = packageJson.version;
 
 export const INSTANCE_PLANS = ["free", "starter", "growth", "pro"] as const;
 export type InstancePlan = (typeof INSTANCE_PLANS)[number];

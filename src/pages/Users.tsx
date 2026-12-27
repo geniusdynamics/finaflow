@@ -440,8 +440,22 @@ export function Users() {
                                     </DialogTrigger>
                                     <DialogContent className="bg-white">
                                       <DialogHeader><DialogTitle className="font-serif text-xl">Change Password</DialogTitle></DialogHeader>
-                                       <form onSubmit={(e) => { e.preventDefault(); if (!passForm.newPassword || passForm.newPassword.length < 8) { toast.error("Password must be at least 8 characters"); return; } changePassword.mutate({ userId: u.id, newPassword: passForm.newPassword }); }} className="space-y-3">
-                                         <div className="space-y-2"><Label>New Password</Label><Input type="password" value={passForm.newPassword} onChange={e => setPassForm(p => ({ ...p, newPassword: e.target.value }))} placeholder="Min 8 characters" minLength={8} required /></div>
+                                       <form onSubmit={(e) => {
+                                         e.preventDefault();
+                                         if (passForm.newPassword.length < 8) { toast.error("Password must be at least 8 characters"); return; }
+                                         const currentPassword = new FormData(e.currentTarget).get("currentPassword");
+                                         changePassword.mutate({
+                                           userId: u.id, newPassword: passForm.newPassword,
+                                           ...(user?.id === u.id && typeof currentPassword === "string" ? { currentPassword } : {}),
+                                         });
+                                       }} className="space-y-3">
+                                         {user?.id === u.id && (
+                                           <div className="space-y-2">
+                                             <Label htmlFor={`current-password-${u.id}`}>Current Password</Label>
+                                             <Input id={`current-password-${u.id}`} name="currentPassword" type="password" autoComplete="current-password" required />
+                                           </div>
+                                         )}
+                                         <div className="space-y-2"><Label>New Password</Label><Input type="password" autoComplete="new-password" value={passForm.newPassword} onChange={e => setPassForm(p => ({ ...p, newPassword: e.target.value }))} placeholder="Min 8 characters" minLength={8} required /></div>
                                         <Button type="submit" className="w-full bg-[#C73E1D]" disabled={changePassword.isPending}>{changePassword.isPending ? "Saving..." : "Update Password"}</Button>
                                       </form>
                                     </DialogContent>
@@ -754,7 +768,7 @@ export function Users() {
             <CardHeader className="pb-3">
               <div className="flex items-center justify-between">
                 <CardTitle className="font-serif text-lg flex items-center gap-2"><ShieldCheck className="h-5 w-5 text-[#D4A854]"/>Permission Matrix</CardTitle>
-                {canManage && (
+                {canManage && user?.isSuperAdmin && (
                   <div className="flex items-center gap-2">
                     {hasChanges && (
                       <Button size="sm" variant="outline" onClick={resetMatrix}><RotateCcw className="mr-1 h-4 w-4"/>Reset</Button>
@@ -765,7 +779,7 @@ export function Users() {
                   </div>
                 )}
               </div>
-              <p className="text-xs text-[#8D8A87]">Checked = allowed. Owner always has all permissions. Changes apply immediately to backend middleware.</p>
+              <p className="text-xs text-[#8D8A87]">Checked = allowed. These role permissions are shared by every account; only the platform administrator can change them.</p>
             </CardHeader>
             <CardContent>
               <div className="overflow-x-auto">

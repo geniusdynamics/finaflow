@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { createRouter, publicQuery, inquiryView } from "./middleware";
+import { createRouter, publicQuery, adminProcedure } from "./middleware";
 import { getDb } from "./queries/connection";
 import { businessInquiries } from "@db/schema";
 import { eq, desc } from "drizzle-orm";
@@ -26,12 +26,13 @@ export const inquiryRouter = createRouter({
       return { id: result.id, success: true };
     }),
 
-  list: inquiryView.query(async () => {
+  // Sales enquiries belong to the platform operator, not to any customer.
+  list: adminProcedure.query(async () => {
     const db = getDb();
     return db.select().from(businessInquiries).orderBy(desc(businessInquiries.createdAt));
   }),
 
-  updateStatus: inquiryView
+  updateStatus: adminProcedure
     .input(z.object({ id: z.number(), status: z.enum(["new", "contacted", "converted", "declined"]) }))
     .mutation(async ({ input }) => {
       const db = getDb();

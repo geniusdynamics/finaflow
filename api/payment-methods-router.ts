@@ -2,8 +2,24 @@ import { z } from "zod";
 import { createRouter, paymentMethodsView, paymentMethodsManage, requireAuthorizedLocation } from "./middleware";
 import { getDb } from "./queries/connection";
 import { paymentMethods, locationPaymentMethods, accounts } from "@db/schema";
-import { eq, and, isNull, asc, sql } from "drizzle-orm";
+import { eq, and, or, isNull, asc, sql } from "drizzle-orm";
 import { logAudit } from "./lib/audit";
+import { TRPCError } from "@trpc/server";
+import { ownAccountsFilter, requireCurrentBusiness, requireOwnAccount } from "./lib/record-scope";
+
+type Ctx = Parameters<typeof requireCurrentBusiness>[0];
+
+/** A method belongs to the current business or to the account that owns that business. */
+async function requireOwnMethod(ctx: Ctx, paymentMethodId: number) {
+  const businessId = await requireCurrentBusiness(ctx);
+  const accountRefId = ctx.user?.currentBusiness?.accountRefId;
+  const [method] = await getDb().select({ id: paymentMethods.id }).from(paymentMethods).where(and(
+    eq(paymentMethods.id, paymentMethodId),
+    isNull(paymentMethods.deletedAt),
+    or(eq(paymentMethods.businessId, businessId), accountRefId ? eq(paymentMethods.accountRefId, accountRefId) : undefined),
+  )).limit(1);
+  if (!method) throw new TRPCError({ code: "NOT_FOUND", message: "Payment method not found" });
+}
 
 export const paymentMethodsRouter = createRouter({
   list: paymentMethodsView.query(async ({ ctx }) => {
@@ -53,6 +69,7 @@ export const paymentMethodsRouter = createRouter({
         if (input.locationId === undefined) {
           throw new Error("locationId is required when linking an account");
         }
+        await requireOwnAccount(ctx, input.linkedAccountId);
         const [linkedAccount] = await db.select().from(accounts).where(
           and(eq(accounts.id, input.linkedAccountId), isNull(accounts.deletedAt), eq(accounts.isActive, true))
         ).limit(1);
@@ -150,6 +167,7 @@ export const paymentMethodsRouter = createRouter({
       const allAccounts = await db.select().from(accounts)
         .where(and(
           isNull(accounts.deletedAt),
+          await ownAccountsFilter(ctx),
           sql`(${eq(accounts.locationId, input.locationId)} OR ${isNull(accounts.locationId)})`
         ));
 
@@ -178,8 +196,10 @@ export const paymentMethodsRouter = createRouter({
       const userId = (ctx as any).user?.id ?? 1;
       const businessId = ctx.user?.currentBusiness?.id ?? ctx.user?.currentBusinessId ?? undefined;
       await requireAuthorizedLocation(ctx, input.locationId);
+      await requireOwnMethod(ctx, input.paymentMethodId);
 
       if (input.linkedAccountId !== undefined) {
+        await requireOwnAccount(ctx, input.linkedAccountId);
         const [linkedAccount] = await db.select().from(accounts).where(
           and(eq(accounts.id, input.linkedAccountId), isNull(accounts.deletedAt), eq(accounts.isActive, true))
         ).limit(1);
@@ -245,8 +265,10 @@ export const paymentMethodsRouter = createRouter({
       const userId = (ctx as any).user?.id ?? 1;
       const businessId = ctx.user?.currentBusiness?.id ?? ctx.user?.currentBusinessId ?? undefined;
       await requireAuthorizedLocation(ctx, input.locationId);
+      await requireOwnMethod(ctx, input.paymentMethodId);
 
       if (input.linkedAccountId !== undefined) {
+        await requireOwnAccount(ctx, input.linkedAccountId);
         const [linkedAccount] = await db.select().from(accounts).where(
           and(eq(accounts.id, input.linkedAccountId), isNull(accounts.deletedAt), eq(accounts.isActive, true))
         ).limit(1);

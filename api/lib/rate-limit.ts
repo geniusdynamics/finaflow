@@ -12,6 +12,7 @@ interface EndpointRateLimit {
 
 const globalStore = new Map<string, RateLimitEntry>();
 const endpointStores = new Map<string, Map<string, RateLimitEntry>>();
+const limiterStores: Array<Map<string, RateLimitEntry>> = [];
 
 function getClientIp(c: Context): string {
   return c.req.header("x-forwarded-for") || c.req.header("x-real-ip") || "unknown";
@@ -41,9 +42,12 @@ function checkRateLimit(store: Map<string, RateLimitEntry>, key: string, windowM
 }
 
 export function createRateLimiter(windowMs: number, max: number) {
+  // Each limiter counts in its own store, so a login counts once for login.
+  const store = new Map<string, RateLimitEntry>();
+  limiterStores.push(store);
   return async (c: Context, next: Next) => {
     const ip = getClientIp(c);
-    if (!checkRateLimit(globalStore, ip, windowMs, max, c)) {
+    if (!checkRateLimit(store, ip, windowMs, max, c)) {
       console.warn(`[rate-limit] global limit exceeded for IP: ${ip}`);
       return c.json({ error: "Too many requests. Please try again later." }, 429);
     }
@@ -87,4 +91,5 @@ export const connectLimiter = createEndpointRateLimiter("connect", { windowMs: 6
 export function clearRateLimitStore(): void {
   globalStore.clear();
   endpointStores.clear();
+  for (const store of limiterStores) store.clear();
 }

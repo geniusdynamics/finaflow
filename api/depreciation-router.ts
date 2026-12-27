@@ -1,5 +1,7 @@
 import { z } from "zod";
+import { TRPCError } from "@trpc/server";
 import { createRouter, accountManage } from "./middleware";
+import { requireOwnBusiness } from "./lib/record-scope";
 import { getDb } from "./queries/connection";
 import { items, fixedAssetDepreciation, journalEntries, journalLines, accounts } from "@db/schema";
 import { eq, and, isNull, desc } from "drizzle-orm";
@@ -45,11 +47,12 @@ export const depreciationRouter = createRouter({
         throw new Error("Unauthorized access to this business");
       }
 
+      await requireOwnBusiness(ctx, business.id);
       const item = await db.query.items.findFirst({
-        where: and(eq(items.id, input.id), isNull(items.deletedAt)),
+        where: and(eq(items.id, input.id), eq(items.businessId, business.id), isNull(items.deletedAt)),
       });
 
-      if (!item) throw new Error("Item not found");
+      if (!item) throw new TRPCError({ code: "NOT_FOUND", message: "Item not found" });
       if (!item.isFixedAsset) throw new Error("Item is not a fixed asset");
       if (!item.purchasePrice) throw new Error("Purchase price not set");
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -123,11 +126,12 @@ export const depreciationRouter = createRouter({
         throw new Error("Unauthorized access to this business");
       }
 
+      await requireOwnBusiness(ctx, business.id);
       const item = await db.query.items.findFirst({
-        where: and(eq(items.id, input.id), isNull(items.deletedAt)),
+        where: and(eq(items.id, input.id), eq(items.businessId, business.id), isNull(items.deletedAt)),
       });
 
-      if (!item) throw new Error("Item not found");
+      if (!item) throw new TRPCError({ code: "NOT_FOUND", message: "Item not found" });
       if (!item.isFixedAsset) throw new Error("Item is not a fixed asset");
       if (item.disposalDate) throw new Error("Asset has been disposed");
 
@@ -245,7 +249,7 @@ export const depreciationRouter = createRouter({
       await db.update(items).set({
         accumulatedDepreciation: newAccumulated.toFixed(2),
         currentBookValue: newBookValue.toFixed(2),
-      }).where(eq(items.id, item.id));
+      }).where(and(eq(items.id, item.id), eq(items.businessId, business.id)));
 
       return { success: true, journalEntryId: journalEntry.id };
     }),
@@ -264,8 +268,9 @@ export const depreciationRouter = createRouter({
       if (!business || business.id !== input.businessId) {
         throw new Error("Unauthorized access to this business");
       }
+      await requireOwnBusiness(ctx, business.id);
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const conditions: any[] = [isNull(fixedAssetDepreciation.isPosted)];
+      const conditions: any[] = [isNull(fixedAssetDepreciation.isPosted), eq(items.businessId, business.id)];
 
       if (input.year) {
         conditions.push(eq(fixedAssetDepreciation.periodYear, input.year));
@@ -307,6 +312,8 @@ export const depreciationRouter = createRouter({
       if (!business || business.id !== input.businessId) {
         throw new Error("Unauthorized access to this business");
       }
+
+      await requireOwnBusiness(ctx, business.id);
 
       const fixedAssets = await db
         .select()

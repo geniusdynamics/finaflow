@@ -1,4 +1,5 @@
 import { getDb } from "../queries/connection";
+import { TRPCError } from "@trpc/server";
 import { journalEntries, journalLines, accounts, ledgerEntries } from "@db/schema";
 import { eq, and, isNull, sql, desc, inArray } from "drizzle-orm";
 import Decimal from "decimal.js";
@@ -24,29 +25,14 @@ export interface CreateJournalEntryInput {
   postImmediately?: boolean;
 }
 
-export async function createJournalEntry(input: CreateJournalEntryInput) {
+/**
+ * Manual journal entries post only against authoritative Chart-of-Accounts entries of one business.
+ * Operational accounts (cash/wallet/bank) belong to the transfer module and are not valid targets
+ * for free-form journal lines.
+ */
+export async function assertJournalAccounts(businessId: number, lines: Pick<JournalLineInput, "accountId">[]) {
   const db = getDb();
-
-  const totalDebits = input.lines.reduce(
-    (sum, line) => sum.plus(line.debit || "0"),
-    d("0")
-  );
-  const totalCredits = input.lines.reduce(
-    (sum, line) => sum.plus(line.credit || "0"),
-    d("0")
-  );
-
-  if (!totalDebits.eq(totalCredits)) {
-    throw new Error(
-      `Journal entry must be balanced. Debits: ${totalDebits.toFixed(2)}, Credits: ${totalCredits.toFixed(2)}`
-    );
-  }
-
-  // ABOUTME: Manual journal entries post only against authoritative Chart-of-Accounts
-  // entries. Operational accounts (cash/wallet/bank) belong to the transfer module
-  // and are not valid targets for free-form journal lines. Reject the entry if any
-  // line targets a non-CoA account.
-  const accountIds = Array.from(new Set(input.lines.map((l) => l.accountId)));
+  const accountIds = Array.from(new Set(lines.map((l) => l.accountId)));
   const coaRows = await db
     .select({
       id: accounts.id,
@@ -68,7 +54,7 @@ export async function createJournalEntry(input: CreateJournalEntryInput) {
       invalidIds.push(aid);
       continue;
     }
-    if (row.businessId !== input.businessId) {
+    if (row.businessId !== businessId) {
       crossBusinessIds.push(aid);
       continue;
     }
@@ -91,6 +77,27 @@ export async function createJournalEntry(input: CreateJournalEntryInput) {
       `Journal entry lines must reference active accounts. Inactive ids: ${inactiveIds.join(", ")}`,
     );
   }
+}
+
+export async function createJournalEntry(input: CreateJournalEntryInput) {
+  const db = getDb();
+
+  const totalDebits = input.lines.reduce(
+    (sum, line) => sum.plus(line.debit || "0"),
+    d("0")
+  );
+  const totalCredits = input.lines.reduce(
+    (sum, line) => sum.plus(line.credit || "0"),
+    d("0")
+  );
+
+  if (!totalDebits.eq(totalCredits)) {
+    throw new Error(
+      `Journal entry must be balanced. Debits: ${totalDebits.toFixed(2)}, Credits: ${totalCredits.toFixed(2)}`
+    );
+  }
+
+  await assertJournalAccounts(input.businessId, input.lines);
 
   const entryNumber = await generateEntryNumber(input.businessId);
 
@@ -130,6 +137,25 @@ export async function createJournalEntry(input: CreateJournalEntryInput) {
   });
 }
 
+/** Validate all saved lines before touching balances, and keep ownership stable until commit. */
+async function lockJournalAccounts(
+  tx: DbClient,
+  businessId: number | null,
+  lines: Pick<JournalLineInput, "accountId">[],
+) {
+  const unavailable = () => new TRPCError({ code: "FORBIDDEN", message: "Journal account unavailable" });
+  if (!businessId) throw unavailable();
+  const ids = [...new Set(lines.map((line) => line.accountId))];
+  const rows = await tx.select({
+    id: accounts.id, accountType: accounts.accountType, currentBalance: accounts.currentBalance,
+  }).from(accounts)
+    .where(and(eq(accounts.businessId, businessId), inArray(accounts.id, ids)))
+    .orderBy(accounts.id)
+    .for("update");
+  if (rows.length !== ids.length) throw unavailable();
+  return { businessId, byId: new Map(rows.map((row) => [row.id, row])) };
+}
+
 export async function postJournalEntry(
   entryId: number,
   postedBy?: number | null,
@@ -155,6 +181,7 @@ export async function postJournalEntry(
   });
 
   return db.transaction(async (trx) => {
+    const { businessId, byId } = await lockJournalAccounts(trx, entry.businessId, lines);
     await trx
       .update(journalEntries)
       .set({
@@ -165,13 +192,7 @@ export async function postJournalEntry(
       .where(eq(journalEntries.id, entryId));
 
     for (const line of lines) {
-      const [account] = await trx
-        .select()
-        .from(accounts)
-        .where(eq(accounts.id, line.accountId))
-        .limit(1);
-
-      if (!account) throw new Error(`Account ${line.accountId} not found`);
+      const account = byId.get(line.accountId)!;
 
       const currentBalance = d(account.currentBalance || "0");
       const debitAmount = d(line.debit || "0");
@@ -201,12 +222,12 @@ export async function postJournalEntry(
         createdBy: postedBy,
       } satisfies typeof ledgerEntries.$inferInsert);
 
+      // Later lines may use the same account.
+      account.currentBalance = newBalance.toFixed(2);
       await trx
         .update(accounts)
-        .set({
-          currentBalance: newBalance.toFixed(2),
-        })
-        .where(eq(accounts.id, line.accountId));
+        .set({ currentBalance: account.currentBalance })
+        .where(and(eq(accounts.id, line.accountId), eq(accounts.businessId, businessId)));
     }
 
     return { success: true };
@@ -432,14 +453,9 @@ export async function unpostJournalEntry(
         )
       );
 
+    const { businessId, byId } = await lockJournalAccounts(tx, entry.businessId, lines);
     for (const line of lines) {
-      const [account] = await tx
-        .select()
-        .from(accounts)
-        .where(eq(accounts.id, line.accountId))
-        .limit(1);
-
-      if (!account) continue;
+      const account = byId.get(line.accountId)!;
 
       const currentBalance = d(account.currentBalance || "0");
       const debitAmount = d(line.debit || "0");
@@ -456,12 +472,11 @@ export async function unpostJournalEntry(
           : currentBalance.plus(debitAmount);
       }
 
+      account.currentBalance = newBalance.toFixed(2);
       await tx
         .update(accounts)
-        .set({
-          currentBalance: newBalance.toFixed(2),
-        })
-        .where(eq(accounts.id, line.accountId));
+        .set({ currentBalance: account.currentBalance })
+        .where(and(eq(accounts.id, line.accountId), eq(accounts.businessId, businessId)));
 
       await tx
         .delete(ledgerEntries)

@@ -1,14 +1,24 @@
 import { z } from "zod";
+import { TRPCError } from "@trpc/server";
 import { createRouter, authedQuery, publicQuery } from "./middleware";
+import { requireCurrentBusiness, requireOwnBusiness } from "./lib/record-scope";
 import { getDb } from "./queries/connection";
 import { feedbackQuestionnaires, feedbackResponses } from "@db/schema";
-import { eq, and, desc, sql, type SQL } from "drizzle-orm";
+import { eq, and, desc, inArray } from "drizzle-orm";
+
+async function requireOwnQuestionnaire(ctx: Parameters<typeof requireCurrentBusiness>[0], id: number) {
+  const businessId = await requireCurrentBusiness(ctx);
+  const [row] = await getDb().select({ id: feedbackQuestionnaires.id }).from(feedbackQuestionnaires)
+    .where(and(eq(feedbackQuestionnaires.id, id), eq(feedbackQuestionnaires.businessId, businessId))).limit(1);
+  if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Questionnaire not found" });
+}
 
 export const feedbackRouter = createRouter({
-  questionnaires: authedQuery.query(async () => {
+  questionnaires: authedQuery.query(async ({ ctx }) => {
     const db = getDb();
+    const businessId = await requireCurrentBusiness(ctx);
     return db.select().from(feedbackQuestionnaires)
-      .where(sql`"feedback_questionnaires"."deletedAt" IS NULL`)
+      .where(eq(feedbackQuestionnaires.businessId, businessId))
       .orderBy(desc(feedbackQuestionnaires.createdAt));
   }),
 
@@ -25,14 +35,16 @@ export const feedbackRouter = createRouter({
       })),
       businessId: z.number().optional(),
     }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const db = getDb();
+      const businessId = await requireCurrentBusiness(ctx);
+      if (input.businessId !== undefined) await requireOwnBusiness(ctx, input.businessId);
       const [result] = await db.insert(feedbackQuestionnaires).values({
         title: input.title,
         description: input.description,
         questions: JSON.stringify(input.questions),
         isActive: true,
-        businessId: input.businessId,
+        businessId,
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
       } as any).returning();
       return { id: result.id, success: true };
@@ -52,7 +64,8 @@ export const feedbackRouter = createRouter({
       })).optional(),
       isActive: z.boolean().optional(),
     }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
+      await requireOwnQuestionnaire(ctx, input.id);
       const db = getDb();
       const { id, ...raw } = input;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -64,10 +77,13 @@ export const feedbackRouter = createRouter({
 
   deleteQuestionnaire: authedQuery
     .input(z.object({ id: z.number() }))
-    .mutation(async ({ input }) => {
-      const db = getDb();
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-      await db.update(feedbackQuestionnaires).set({ deletedAt: new Date() } as any).where(eq(feedbackQuestionnaires.id, input.id));
+    .mutation(async ({ input, ctx }) => {
+      await requireOwnQuestionnaire(ctx, input.id);
+      // The table has no soft-delete column, so the questionnaire goes with its answers.
+      await getDb().transaction(async (tx) => {
+        await tx.delete(feedbackResponses).where(eq(feedbackResponses.questionnaireId, input.id));
+        await tx.delete(feedbackQuestionnaires).where(eq(feedbackQuestionnaires.id, input.id));
+      });
       return { success: true };
     }),
 
@@ -81,6 +97,9 @@ export const feedbackRouter = createRouter({
     }))
     .mutation(async ({ input }) => {
       const db = getDb();
+      const [open] = await db.select({ id: feedbackQuestionnaires.id }).from(feedbackQuestionnaires)
+        .where(and(eq(feedbackQuestionnaires.id, input.questionnaireId), eq(feedbackQuestionnaires.isActive, true))).limit(1);
+      if (!open) throw new TRPCError({ code: "NOT_FOUND", message: "Questionnaire not found or closed" });
       await db.insert(feedbackResponses).values({
         questionnaireId: input.questionnaireId,
         respondentName: input.respondentName,
@@ -93,12 +112,16 @@ export const feedbackRouter = createRouter({
 
   responses: authedQuery
     .input(z.object({ questionnaireId: z.number().optional() }).optional())
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
       const db = getDb();
-      const conditions: SQL<unknown>[] = [];
+      const businessId = await requireCurrentBusiness(ctx);
+      if (input?.questionnaireId) await requireOwnQuestionnaire(ctx, input.questionnaireId);
+      const own = db.select({ id: feedbackQuestionnaires.id }).from(feedbackQuestionnaires)
+        .where(eq(feedbackQuestionnaires.businessId, businessId));
+      const conditions = [inArray(feedbackResponses.questionnaireId, own)];
       if (input?.questionnaireId) conditions.push(eq(feedbackResponses.questionnaireId, input.questionnaireId));
       const rows = await db.select().from(feedbackResponses)
-        .where(conditions.length > 0 ? and(...conditions) : undefined)
+        .where(and(...conditions))
         .orderBy(desc(feedbackResponses.createdAt));
       return rows.map(r => ({ ...r, answers: typeof r.answers === "string" ? JSON.parse(r.answers) : r.answers }));
     }),

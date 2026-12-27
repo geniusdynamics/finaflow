@@ -91,8 +91,11 @@ const expenseCategoryMappings: Record<string, { accountingClass: string; default
   "Airtime/Data": { accountingClass: "operating_expense", defaultAccountCode: "6000" },
 };
 
-export async function seedAccountingData(businessId: number, locationId?: number) {
-  const db = getDb();
+export async function seedAccountingData(
+  businessId: number,
+  locationId?: number,
+  db: Pick<ReturnType<typeof getDb>, "insert" | "query" | "select" | "update"> = getDb(),
+) {
 
   // Idempotent upsert: the unique index on (businessId, systemKey) makes ON CONFLICT
   // safe, and DO NOTHING on the systemKey conflict lets duplicate accountCode entries
