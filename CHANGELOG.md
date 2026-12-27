@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Fixed
+- The migration runner stops on required failures and explicitly defers
+  `0017_steep_tarantula.sql` without marking it applied. Integration coverage
+  exercises installation, historical upgrades, failures and reruns.
+
+### Fixed
+- Standalone startup checks the installation identity and both job schedules
+  before listening. Docker checks the actual IPv4 health endpoint. Regression
+  tests cover missing prerequisites and shared retry deadlines across replicas.
+
 ### Changed
 - Docker startup now requires `RUN_AP_REPAIR=true` for the one-time AP repair.
   Trial jobs wait five minutes on first start. `SUBSCRIPTION_SWEEP_UTC`
