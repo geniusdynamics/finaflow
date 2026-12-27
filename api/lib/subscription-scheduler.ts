@@ -1,5 +1,5 @@
 import { eq } from "drizzle-orm";
-import { subscriptionJobSchedule as jobs } from "@db/schema";
+import { instanceIdentity, subscriptionJobSchedule as jobs } from "@db/schema";
 import type { getDb } from "../queries/connection";
 import { TRIAL_JOB_INTERVAL_MS } from "./subscriptions";
 import { SUBSCRIPTION_SWEEP_INTERVAL_MS as day } from "./subscription-sweep";
@@ -15,62 +15,83 @@ type Options = {
 
 const retryMs = 60_000;
 
-export function startSubscriptionJobs(options: Options) {
+export async function startSubscriptionJobs(options: Options) {
   const { db, sweepUtc } = options;
   if (sweepUtc !== undefined && !/^([01]\d|2[0-3]):[0-5]\d$/.test(sweepUtc)) {
     throw new Error("SUBSCRIPTION_SWEEP_UTC must be HH:mm in UTC");
   }
 
+  const started = Date.now();
+  const cadence = { trial: "5m", sweep: sweepUtc ?? "startup" };
+  function next(job: Job, now: number) {
+    if (job === "trial") return now + TRIAL_JOB_INTERVAL_MS;
+    if (!sweepUtc) return now + day;
+    const [hour, minute] = sweepUtc.split(":").map(Number);
+    const today = new Date(now).setUTCHours(hour, minute, 0, 0);
+    return today > now ? today : today + day;
+  }
+
+  // Complete both migrations' startup invariants before arming any timers
+  // or allowing the standalone server to listen.
+  await db.transaction(async tx => {
+    const identities = await tx.select().from(instanceIdentity);
+    if (identities.length !== 1 || !identities[0].singleton || !identities[0].installationId) {
+      throw new Error("Missing or invalid installation identity (migration 0039)");
+    }
+    for (const job of ["trial", "sweep"] as const) {
+      const schedule = cadence[job];
+      const nextDue = new Date(schedule === "startup" ? started : next(job, started));
+      await tx.insert(jobs).values({ job, schedule, nextDue }).onConflictDoNothing();
+      const [row] = await tx.select().from(jobs).where(eq(jobs.job, job)).for("update");
+      if (!row || !Number.isFinite(row.nextDue.getTime())) throw new Error(`Invalid ${job} schedule`);
+      if (row.schedule !== schedule) {
+        await tx.update(jobs).set({ schedule, nextDue, retrying: false }).where(eq(jobs.job, job));
+      }
+    }
+  });
+
   let stopped = false;
-  function schedule(job: Job, cadence: string, next: (now: number) => number) {
-    const legacy = cadence === "startup";
-    const started = Date.now();
+  function schedule(job: Job) {
+    const expected = cadence[job];
+    const legacy = expected === "startup";
     let timer: NodeJS.Timeout | undefined;
     let pending: Promise<void>;
 
     // The row lock spans the job, including digest delivery. Job code uses
-    // its own connections; only a successful return advances the deadline.
+    // its own connections. Commit backoff before another replica can retry.
     async function tick(initial: boolean) {
       let wake: number;
-      let retryInitial = false;
       try {
         wake = await db.transaction(async tx => {
-          const first = new Date(legacy ? started : next(started));
-          if (initial) {
-            await tx.insert(jobs).values({ job, schedule: cadence, nextDue: first })
-              .onConflictDoNothing();
-          }
           const [row] = await tx.select().from(jobs).where(eq(jobs.job, job))
             .for("update");
           const now = Date.now();
           if (!row) throw new Error(`Missing ${job} schedule`);
-          if (row.schedule !== cadence) {
-            // Only startup adopts a new setting. Retiring replicas must
-            // never undo the new schedule during a rolling deployment.
-            if (!initial) return now + retryMs;
-            await tx.update(jobs).set({ schedule: cadence, nextDue: first })
-              .where(eq(jobs.job, job));
-            row.nextDue = first;
-          }
+          if (row.schedule !== expected) return now + retryMs;
           const due = row.nextDue.getTime();
           if (initial && !legacy) return due > now ? due : now + retryMs;
           // Unconfigured servers retain the startup sweep unless another
           // replica completed one while this process was starting.
-          if (due > now && (!initial || due >= started + day)) return due;
+          if (due > now && (!initial || row.retrying || due >= started + day)) return due;
           if (stopped) return now + retryMs;
-          await options[job]();
-          const nextDue = next(legacy ? Date.now() : now);
-          await tx.update(jobs).set({ nextDue: new Date(nextDue) }).where(eq(jobs.job, job));
+          let retrying = false;
+          try {
+            await options[job]();
+          } catch (error) {
+            retrying = true;
+            options.onError(job, error);
+          }
+          const nextDue = retrying ? Date.now() + retryMs : next(job, legacy ? Date.now() : now);
+          await tx.update(jobs).set({ nextDue: new Date(nextDue), retrying }).where(eq(jobs.job, job));
           return nextDue;
         });
       } catch (error) {
-        retryInitial = initial;
         options.onError(job, error);
         wake = Date.now() + retryMs;
       }
       if (!stopped) {
         timer = setTimeout(() => {
-          pending = tick(retryInitial);
+          pending = tick(false);
           return pending;
         }, Math.max(1, wake - Date.now()));
         timer.unref();
@@ -87,13 +108,8 @@ export function startSubscriptionJobs(options: Options) {
     };
   }
 
-  const trial = schedule("trial", "5m", now => now + TRIAL_JOB_INTERVAL_MS);
-  const sweep = schedule("sweep", sweepUtc ?? "startup", now => {
-    if (!sweepUtc) return now + day;
-    const [hour, minute] = sweepUtc.split(":").map(Number);
-    const today = new Date(now).setUTCHours(hour, minute, 0, 0);
-    return today > now ? today : today + day;
-  });
+  const trial = schedule("trial");
+  const sweep = schedule("sweep");
   return {
     idle: () => Promise.all([trial.idle(), sweep.idle()]),
     async stop() {

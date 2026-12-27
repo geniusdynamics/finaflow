@@ -125,6 +125,7 @@ export const subscriptionJobSchedule = pgTable("subscription_job_schedule", {
   job: text("job").primaryKey(),
   schedule: text("schedule").notNull(),
   nextDue: timestamp("next_due", { withTimezone: true }).notNull(),
+  retrying: boolean("retrying").default(false).notNull(),
 });
 
 export const instanceIdentity = pgTable("instance_identity", {

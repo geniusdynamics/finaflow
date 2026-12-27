@@ -661,7 +661,7 @@ const runStandaloneServer = shouldStartStandaloneServer({
   DEV: process.env.NODE_ENV === "development",
 });
 
-const subscriptionJobs = runStandaloneServer ? startSubscriptionJobs({
+const subscriptionJobs = runStandaloneServer ? await startSubscriptionJobs({
   db: getDb(),
   sweepUtc: process.env.SUBSCRIPTION_SWEEP_UTC,
   async trial() {

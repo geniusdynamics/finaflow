@@ -22,5 +22,5 @@ USER finaflow
 
 EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-  CMD wget --no-verbose --tries=1 --spider http://localhost:3000/health || exit 0
+  CMD wget -q -O /dev/null "http://127.0.0.1:${PORT:-3200}/health" || exit 1
 CMD ["sh", "-c", "npx tsx scripts/run-migrations.ts && if [ \"${RUN_AP_REPAIR:-false}\" = true ]; then npx tsx scripts/fix-duplicate-ap-accounts.ts; fi && npx tsx scripts/fix-mobile-wallet-transactions.ts && exec node dist/boot.js"]
