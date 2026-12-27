@@ -9,7 +9,7 @@ import { paginatedResponse, successResponse, errorResponse } from "../../lib/api
 import { listSubscriptions, listSubscriptionPayments, logIntegration, resolveActingUserId } from "../../lib/integration-service";
 import { updatedSinceQuerySchema } from "../../schemas";
 import { getDb } from "../../queries/connection";
-import { subscriptions as subscriptionsTable } from "@db/schema";
+import { subscriptions as subscriptionsTable, accounts, locations } from "@db/schema";
 import { recordPaymentInTx } from "../../lib/subscription-service";
 
 const subscriptions = new Hono<{ Variables: ApiKeyVariables }>();
@@ -88,6 +88,15 @@ subscriptions.post("/:id/payments", resolveApiKeyMiddleware("subscriptions:write
       .limit(1);
     if (!subscription) {
       return errorResponse(c, 404, "NOT_FOUND", "Subscription not found");
+    }
+    if (input.accountId) {
+      const [account] = await db
+        .select({ businessId: accounts.businessId, locationBusinessId: locations.businessId }).from(accounts)
+        .leftJoin(locations, eq(accounts.locationId, locations.id))
+        .where(and(eq(accounts.id, input.accountId), isNull(accounts.deletedAt))).limit(1);
+      if (!account || (account.businessId ?? account.locationBusinessId) !== apiKey.businessId) {
+        return errorResponse(c, 404, "NOT_FOUND", "Account not found");
+      }
     }
 
     // API keys act on behalf of the subscription's creator (else the business owner).

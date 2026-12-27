@@ -1,13 +1,26 @@
 import { z } from "zod";
-import { createRouter, accountQuery, accountManage } from "./middleware";
+import { TRPCError } from "@trpc/server";
+import { createRouter, accountQuery, accountManage, requireAuthorizedLocation } from "./middleware";
+import { requireOwnBusiness } from "./lib/record-scope";
 import { getDb } from "./queries/connection";
 import { accounts, coaSubtypes } from "@db/schema";
 import { eq, and, isNull, desc } from "drizzle-orm";
 
+/** The account, only when it belongs to the caller's current business. */
+async function requireChartAccount(ctx: Parameters<typeof requireOwnBusiness>[0], id: number, businessId: number) {
+  await requireOwnBusiness(ctx, businessId);
+  const account = await getDb().query.accounts.findFirst({
+    where: and(eq(accounts.id, id), eq(accounts.businessId, businessId), isNull(accounts.deletedAt)),
+  });
+  if (!account) throw new TRPCError({ code: "NOT_FOUND", message: "Account not found" });
+  return account;
+}
+
 export const chartOfAccountsRouter = createRouter({
   list: accountQuery
     .input(z.object({ businessId: z.number() }))
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
+      await requireOwnBusiness(ctx, input.businessId);
       const db = getDb();
       const allAccounts = await db
         .select()
@@ -37,7 +50,8 @@ export const chartOfAccountsRouter = createRouter({
 
   getByType: accountQuery
     .input(z.object({ businessId: z.number(), accountType: z.enum(["asset", "liability", "equity", "revenue", "expense"]) }))
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
+      await requireOwnBusiness(ctx, input.businessId);
       const db = getDb();
       return db
         .select()
@@ -73,7 +87,10 @@ export const chartOfAccountsRouter = createRouter({
         isPaymentMethod: z.boolean().default(false),
       })
     )
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
+      await requireOwnBusiness(ctx, input.businessId);
+      if (input.locationId) await requireAuthorizedLocation(ctx, input.locationId);
+      if (input.parentAccountId) await requireChartAccount(ctx, input.parentAccountId, input.businessId);
       const db = getDb();
 
       const existing = await db.query.accounts.findFirst({
@@ -126,14 +143,10 @@ export const chartOfAccountsRouter = createRouter({
         externalSystem: z.string().optional(),
       })
     )
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const db = getDb();
-
-      const account = await db.query.accounts.findFirst({
-        where: and(eq(accounts.id, input.id), isNull(accounts.deletedAt)),
-      });
-
-      if (!account) throw new Error("Account not found");
+      await requireChartAccount(ctx, input.id, input.businessId);
+      if (input.parentAccountId) await requireChartAccount(ctx, input.parentAccountId, input.businessId);
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const updates: any = {};
       if (input.name !== undefined) updates.name = input.name;
@@ -144,44 +157,36 @@ export const chartOfAccountsRouter = createRouter({
       if (input.externalId !== undefined) updates.externalId = input.externalId;
       if (input.externalSystem !== undefined) updates.externalSystem = input.externalSystem;
 
-      await db.update(accounts).set(updates).where(eq(accounts.id, input.id));
+      await db.update(accounts).set(updates).where(and(eq(accounts.id, input.id), eq(accounts.businessId, input.businessId)));
       return { success: true };
     }),
 
   delete: accountManage
     .input(z.object({ id: z.number(), businessId: z.number() }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const db = getDb();
-
-      const account = await db.query.accounts.findFirst({
-        where: and(eq(accounts.id, input.id), isNull(accounts.deletedAt)),
-      });
-
-      if (!account) throw new Error("Account not found");
+      const account = await requireChartAccount(ctx, input.id, input.businessId);
       if (account.currentBalance && parseFloat(account.currentBalance) !== 0) {
         throw new Error("Cannot delete account with non-zero balance");
       }
 
-      await db.update(accounts).set({ deletedAt: new Date() }).where(eq(accounts.id, input.id));
+      await db.update(accounts).set({ deletedAt: new Date() })
+        .where(and(eq(accounts.id, input.id), eq(accounts.businessId, input.businessId)));
       return { success: true };
     }),
 
   getAccountBalance: accountQuery
     .input(z.object({ id: z.number(), businessId: z.number() }))
-    .query(async ({ input }) => {
-      const db = getDb();
-      const account = await db.query.accounts.findFirst({
-        where: and(eq(accounts.id, input.id), isNull(accounts.deletedAt)),
-      });
-
-      if (!account) throw new Error("Account not found");
+    .query(async ({ input, ctx }) => {
+      const account = await requireChartAccount(ctx, input.id, input.businessId);
 
       return { account, normalBalance: getNormalBalance(account.accountType || "") };
     }),
 
   validateCode: accountQuery
     .input(z.object({ businessId: z.number(), accountCode: z.string(), excludeId: z.number().optional() }))
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
+      await requireOwnBusiness(ctx, input.businessId);
       const db = getDb();
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const conditions: any[] = [
@@ -200,7 +205,8 @@ export const chartOfAccountsRouter = createRouter({
 
   getNextAccountCode: accountQuery
     .input(z.object({ businessId: z.number(), accountType: z.enum(["asset", "liability", "equity", "revenue", "expense"]) }))
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
+      await requireOwnBusiness(ctx, input.businessId);
       const db = getDb();
       const codeRanges: Record<string, { start: number; prefix: string }> = {
         asset: { start: 1000, prefix: "1" },

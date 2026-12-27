@@ -1,10 +1,11 @@
 // ABOUTME: Admin API for wallet provider configuration, exchange rate management, and provider health monitoring.
-// ABOUTME: All procedures require WALLET_ADMIN permission. Covers provider activation, config, rates, and reconciliation.
+// ABOUTME: Provider settings need WALLET_ADMIN on the caller's own branch; shared rates and currencies need the platform administrator.
 import { z } from "zod";
-import { createRouter, walletAdmin, walletQuery } from "./middleware";
+import { createRouter, walletAdmin, walletQuery, adminProcedure, requireAuthorizedLocation, getCurrentBusinessLocationIds } from "./middleware";
+import { requireOwnAccount } from "./lib/record-scope";
 import { getDb } from "./queries/connection";
 import { providerConfigs, supportedCurrencies, exchangeRates, mobileWalletTransactions, mobileWalletProviders } from "@db/schema";
-import { eq, and, isNull, desc, sql } from "drizzle-orm";
+import { eq, and, isNull, desc, sql, inArray } from "drizzle-orm";
 import { walletRegistry } from "./lib/mobile-wallet/provider-registry";
 
 export const walletManagementRouter = createRouter({
@@ -43,7 +44,9 @@ export const walletManagementRouter = createRouter({
         accountId: z.number(),
         config: z.record(z.string(), z.unknown()).optional(),
       }))
-      .mutation(async ({ input }) => {
+      .mutation(async ({ input, ctx }) => {
+        await requireAuthorizedLocation(ctx, input.locationId);
+        await requireOwnAccount(ctx, input.accountId);
         const db = getDb();
         await db.insert(providerConfigs).values({
           locationId: input.locationId,
@@ -61,7 +64,8 @@ export const walletManagementRouter = createRouter({
 
     deactivate: walletAdmin
       .input(z.object({ locationId: z.number(), provider: z.string() }))
-      .mutation(async ({ input }) => {
+      .mutation(async ({ input, ctx }) => {
+        await requireAuthorizedLocation(ctx, input.locationId);
         const db = getDb();
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
         await db.update(providerConfigs).set({ deletedAt: new Date(), isActive: false } as any)
@@ -71,7 +75,9 @@ export const walletManagementRouter = createRouter({
 
     setDefault: walletAdmin
       .input(z.object({ locationId: z.number(), provider: z.string(), accountId: z.number() }))
-      .mutation(async ({ input }) => {
+      .mutation(async ({ input, ctx }) => {
+        await requireAuthorizedLocation(ctx, input.locationId);
+        await requireOwnAccount(ctx, input.accountId);
         const db = getDb();
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
         await db.update(providerConfigs).set({ isDefault: false } as any)
@@ -88,7 +94,8 @@ export const walletManagementRouter = createRouter({
 
     testConnection: walletAdmin
       .input(z.object({ locationId: z.number(), provider: z.string() }))
-      .mutation(async ({ input }) => {
+      .mutation(async ({ input, ctx }) => {
+        await requireAuthorizedLocation(ctx, input.locationId);
         const provider = walletRegistry.get(input.provider);
         if (!provider) return { success: false, error: `Provider ${input.provider} not registered` };
         return { success: true, provider: input.provider, features: provider.features };
@@ -96,7 +103,9 @@ export const walletManagementRouter = createRouter({
 
     health: walletQuery
       .input(z.object({ locationId: z.number().optional() }))
-      .query(async ({ input: _input, ctx: _ctx }) => {
+      .query(async ({ input, ctx }) => {
+        if (input.locationId) await requireAuthorizedLocation(ctx, input.locationId);
+        const locationIds = input.locationId ? [input.locationId] : await getCurrentBusinessLocationIds(ctx);
         const db = getDb();
         const providers = walletRegistry.getAll();
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -106,9 +115,9 @@ export const walletManagementRouter = createRouter({
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
           let lastTxn: any = null;
           try {
-            const recentTxns = await db.select()
+            const recentTxns = locationIds.length === 0 ? [] : await db.select()
               .from(mobileWalletTransactions)
-              .where(and(eq(mobileWalletTransactions.provider, provider.code), isNull(mobileWalletTransactions.deletedAt)))
+              .where(and(eq(mobileWalletTransactions.provider, provider.code), inArray(mobileWalletTransactions.locationId, locationIds), isNull(mobileWalletTransactions.deletedAt)))
               .orderBy(desc(mobileWalletTransactions.createdAt))
               .limit(1);
             lastTxn = recentTxns[0] ?? null;
@@ -161,7 +170,7 @@ export const walletManagementRouter = createRouter({
         ];
       }),
 
-    manualUpdate: walletAdmin
+    manualUpdate: adminProcedure
       .input(z.object({
         fromCurrency: z.string().min(3).max(3),
         toCurrency: z.string().min(3).max(3),
@@ -173,7 +182,7 @@ export const walletManagementRouter = createRouter({
         return { success: true, message: `Manual rate saved: ${input.fromCurrency}→${input.toCurrency} = ${input.rate}` };
       }),
 
-    sync: walletAdmin
+    sync: adminProcedure
       .mutation(async () => {
         const { currencyConverter } = await import("./lib/currency-converter");
         try {
@@ -209,7 +218,7 @@ export const walletManagementRouter = createRouter({
       ];
     }),
 
-    toggle: walletAdmin
+    toggle: adminProcedure
       .input(z.object({ code: z.string().min(3).max(3), isActive: z.boolean() }))
       .mutation(async ({ input }) => {
         const db = getDb();
@@ -224,7 +233,7 @@ export const walletManagementRouter = createRouter({
         }
       }),
 
-    create: walletAdmin
+    create: adminProcedure
       .input(z.object({
         code: z.string().length(3),
         name: z.string().min(2),

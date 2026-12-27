@@ -6,10 +6,11 @@ import { createRouter, authedQuery, userManage, requireAuthorizedLocation, getAu
 import { getDb } from "./queries/connection";
 import { users, userBusinesses, userLocations, refreshTokens } from "@db/schema";
 import { eq, and, isNull, inArray } from "drizzle-orm";
-import { hashPassword } from "./lib/password";
+import { hashPassword, verifyPassword } from "./lib/password";
 import { setAdminPassword } from "./lib/admin-password-change";
 import { logAudit, logCrossAccountAccess } from "./lib/audit";
 import { findLinkedRecordsForUser, formatLinkedRecordsMessage } from "./lib/user-references";
+import { accountBusinessIds, assertCanAssignRole } from "./lib/tenant-scope";
 
 type CreateUserInput = {
   username: string;
@@ -306,8 +307,9 @@ export const usersRouter = createRouter({
       const locationIds = await getUserLocationIds(input.id);
       const { scopeMode, effectiveLocationIds } = computeScopeMode(rows[0].role, locationIds);
 
+      const { passwordHash: _passwordHash, unionId: _unionId, ...user } = rows[0];
       return {
-        ...rows[0],
+        ...user,
         locationIds,
         scopeMode,
         effectiveLocationIds,
@@ -327,10 +329,11 @@ export const usersRouter = createRouter({
     }))
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
-      const accountId = ctx.user?.accountId ?? ctx.user?.currentBusiness?.accountId ?? null;
+      const accountId = ctx.user?.accountId ?? null;
       const currentBusinessId = ctx.user?.currentBusiness?.id ?? ctx.user?.currentBusinessId ?? null;
       const currentUserId = ctx.user?.id;
       if (!accountId) throw new Error("Account context required to create user");
+      assertCanAssignRole(ctx.user!, null, input.role);
       const existing = await db.select().from(users)
         .where(and(eq(users.username, input.username), eq(users.accountId, accountId)))
         .limit(1);
@@ -417,6 +420,8 @@ export const usersRouter = createRouter({
         throw new Error("User not found in this account");
       }
 
+      if (updates.role) assertCanAssignRole(ctx.user!, targetUser.role, updates.role);
+      if (updates.locationId !== undefined) await requireAuthorizedLocation(ctx, updates.locationId);
       // Only handle location sync when locationIds was explicitly
       // passed. A simple role-only edit should not touch user_locations.
       const locationIdsExplicitlyPassed = "locationIds" in input;
@@ -436,7 +441,11 @@ export const usersRouter = createRouter({
         if (updates.role && updates.role !== targetUser.role) {
           await tx.update(userBusinesses)
             .set({ role: updates.role })
-            .where(and(eq(userBusinesses.userId, id), eq(userBusinesses.isActive, true)));
+            .where(and(
+              eq(userBusinesses.userId, id),
+              eq(userBusinesses.isActive, true),
+              inArray(userBusinesses.businessId, accountBusinessIds(accountId)),
+            ));
         }
 
         if (Array.isArray(nextLocationIds)) {
@@ -704,6 +713,7 @@ export const usersRouter = createRouter({
   changePassword: userManage
     .input(z.object({
       userId: z.number(),
+      currentPassword: z.string().min(1).optional(),
       newPassword: z.string().min(8).max(100),
     }))
     .mutation(async ({ input, ctx }) => {
@@ -726,6 +736,11 @@ export const usersRouter = createRouter({
       }
       if (input.userId !== ctx.user!.id) {
         return setAdminPassword(input.userId, ctx.user!.id, input.newPassword, "Account administrator set password");
+      }
+      if (!input.currentPassword) throw new Error("Current password is required");
+      const current = await db.select({ hash: users.passwordHash }).from(users).where(eq(users.id, input.userId)).limit(1);
+      if (!current[0]?.hash || !(await verifyPassword(input.currentPassword, current[0].hash))) {
+        throw new Error("Current password is incorrect");
       }
       const newHash = await hashPassword(input.newPassword);
       await db.transaction(async tx => {

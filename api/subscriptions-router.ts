@@ -358,10 +358,12 @@ async function assertOwned(
       ? await db.select({ id: expenseCategories.id, businessId: expenseCategories.businessId }).from(expenseCategories).where(eq(expenseCategories.id, id))
       : table === "vendor"
         ? await db.select({ id: suppliers.id, businessId: suppliers.businessId }).from(suppliers).where(eq(suppliers.id, id))
-        : await db.select({ id: accounts.id, businessId: accounts.businessId }).from(accounts).where(eq(accounts.id, id));
+        // Older money accounts carry their business only through their branch.
+        : await db.select({ id: accounts.id, businessId: sql<number | null>`coalesce(${accounts.businessId}, ${locations.businessId})`.mapWith(Number) })
+          .from(accounts).leftJoin(locations, eq(accounts.locationId, locations.id)).where(eq(accounts.id, id));
   const row: { id: number; businessId: number | null } | undefined = rows[0];
   if (!row) throw new Error(`${table} not found`);
-  if (row.businessId != null && row.businessId !== businessId) {
+  if (table === "account" ? row.businessId !== businessId : row.businessId != null && row.businessId !== businessId) {
     throw new Error(`${table} does not belong to the active business`);
   }
 }
@@ -706,6 +708,7 @@ export const subscriptionsRouter = createRouter({
       const businessId = getBusinessId(ctx);
       const userId = ctx.user?.id ?? 0;
       const row = await getSubscriptionChecked(ctx, input.id);
+      if (input.accountId) await assertOwned("account", input.accountId, businessId);
       if (row.isOneTime) throw new Error("One-time purchases cannot be renewed");
       if (row.status === "cancelled") throw new Error("Cancelled subscriptions cannot be renewed");
 
@@ -762,6 +765,7 @@ export const subscriptionsRouter = createRouter({
       const businessId = getBusinessId(ctx);
       const userId = ctx.user?.id ?? 0;
       const row = await getSubscriptionChecked(ctx, input.subscriptionId);
+      if (input.accountId) await assertOwned("account", input.accountId, businessId);
       const cycleDueDate = input.cycleDueDate ?? row.nextDueDate;
       const defaultNotifyDays = Number(await getSubscriptionSetting(db, businessId, "subscriptions_default_notify_days", "7")) || 7;
 

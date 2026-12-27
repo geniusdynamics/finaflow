@@ -3,6 +3,17 @@
 ## [Unreleased]
 
 ### Fixed
+- Team now asks for the current password when you change your own password.
+- Added regression coverage for business selection, API keys, journal posting
+  and unposting, and staff access when a partner manages payroll.
+
+## [1.8.1] - 2026-12-27
+
+### Changed
+- Demo seeding is now a local command only (`npm run seed:demo`, with
+  `DEMO_USER_PASSWORD`).
+
+### Fixed
 - The migration runner stops on required failures and explicitly defers
   `0017_steep_tarantula.sql` without marking it applied. Integration coverage
   exercises installation, historical upgrades, failures and reruns.

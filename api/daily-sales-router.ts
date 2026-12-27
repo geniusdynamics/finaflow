@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { TRPCError } from "@trpc/server";
 import { createRouter, salesQuery, salesViewOwn, salesCreate, getCurrentBusinessLocationIds, requireAuthorizedLocation, requireAuthorizedEntity } from "./middleware";
 import { getDb } from "./queries/connection";
 import { dailySales, accounts, ledgerEntries, attachments, dailySalePayments, locationPaymentMethods, locations } from "@db/schema";
@@ -354,8 +355,12 @@ export const dailySalesRouter = createRouter({
 
   deleteAttachment: salesCreate
     .input(z.object({ id: z.number() }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const db = getDb();
+      const [attachment] = await db.select({ recordType: attachments.recordType, recordId: attachments.recordId })
+        .from(attachments).where(eq(attachments.id, input.id)).limit(1);
+      if (attachment?.recordType !== "daily_sales") throw new TRPCError({ code: "NOT_FOUND", message: "Attachment not found" });
+      await requireAuthorizedEntity(ctx, dailySales, attachment.recordId);
       await db.delete(attachments).where(eq(attachments.id, input.id));
       return { success: true };
     }),

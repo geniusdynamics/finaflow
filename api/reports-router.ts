@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { createRouter, reportQuery, budgetManage, getCurrentBusinessLocationIds } from "./middleware";
+import { createRouter, reportQuery, budgetManage, getCurrentBusinessLocationIds, requireAuthorizedLocation } from "./middleware";
+import { requireOwnBusiness, requireUsableCategory } from "./lib/record-scope";
 import { getDb } from "./queries/connection";
 import { dailySales, expenses, bills, expenseCategories, budgetPlans, budgetPlanBuckets, budgetBucketLines } from "@db/schema";
 import { eq, and, isNull, sql, inArray } from "drizzle-orm";
@@ -368,10 +369,10 @@ export const reportsRouter = createRouter({
 
   getCogsTarget: reportQuery
     .input(z.object({ locationId: z.number().optional() }))
-    .query(async () => ({
-      targetFoodCostPercent: "35",
-      alertThresholdPercent: "38",
-    })),
+    .query(async ({ input, ctx }) => {
+      if (input.locationId !== undefined) await requireAuthorizedLocation(ctx, input.locationId);
+      return { targetFoodCostPercent: "35", alertThresholdPercent: "38" };
+    }),
 
   setBudget: budgetManage
     .input(z.object({
@@ -381,9 +382,11 @@ export const reportsRouter = createRouter({
       amount: z.string(),
       locationId: z.number(),
     }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const db = getDb();
       const { year, month, categoryId, amount, locationId } = input;
+      await requireAuthorizedLocation(ctx, locationId);
+      await requireUsableCategory(ctx, categoryId);
 
       // Find or create a monthly budget plan for this location + year
       let [plan] = await db
@@ -474,7 +477,12 @@ export const reportsRouter = createRouter({
         locationId: z.number(),
       })),
     }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
+      // Check every row before writing any of them.
+      for (const entry of input.budgets) {
+        await requireAuthorizedLocation(ctx, entry.locationId);
+        await requireUsableCategory(ctx, entry.categoryId);
+      }
       const db = getDb();
       const MONTH_NAMES = [
         "January", "February", "March", "April", "May", "June",
@@ -631,32 +639,39 @@ export const reportsRouter = createRouter({
 
   setCogsTarget: reportQuery
     .input(z.object({ locationId: z.number(), cogsTarget: z.string() }))
-    .mutation(async () => ({ success: true })),
+    .mutation(async ({ input, ctx }) => {
+      await requireAuthorizedLocation(ctx, input.locationId);
+      return { success: true };
+    }),
 
   incomeStatement: reportQuery
     .input(z.object({ businessId: z.number(), startDate: z.string(), endDate: z.string(), saveReport: z.boolean().default(false) }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
+      await requireOwnBusiness(ctx, input.businessId);
       const { generateIncomeStatement } = await import("./lib/reports");
       return generateIncomeStatement(input.businessId, new Date(input.startDate), new Date(input.endDate));
     }),
 
   balanceSheet: reportQuery
     .input(z.object({ businessId: z.number(), asOfDate: z.string(), saveReport: z.boolean().default(false) }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
+      await requireOwnBusiness(ctx, input.businessId);
       const { generateBalanceSheet } = await import("./lib/reports");
       return generateBalanceSheet(input.businessId, new Date(input.asOfDate));
     }),
 
   trialBalance: reportQuery
     .input(z.object({ businessId: z.number(), asOfDate: z.string(), saveReport: z.boolean().default(false) }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
+      await requireOwnBusiness(ctx, input.businessId);
       const { generateTrialBalance } = await import("./lib/reports");
       return generateTrialBalance(input.businessId, new Date(input.asOfDate));
     }),
 
   assetRegister: reportQuery
     .input(z.object({ businessId: z.number(), saveReport: z.boolean().default(false) }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
+      await requireOwnBusiness(ctx, input.businessId);
       const { generateAssetRegister } = await import("./lib/reports");
       return generateAssetRegister(input.businessId);
     }),

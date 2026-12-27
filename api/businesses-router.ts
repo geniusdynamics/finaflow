@@ -2,7 +2,9 @@
 // ABOUTME: Keeps business creation, plan changes, and access switching aligned with shared subscription and audit rules.
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { z } from "zod";
-import { createRouter, publicQuery, authedQuery, businessManage } from "./middleware";
+import { createRouter, publicQuery, authedQuery, businessManage, requireBusinessPermission, PERMISSIONS } from "./middleware";
+import { TRPCError } from "@trpc/server";
+import { isPlatformAdmin } from "./lib/tenant-scope";
 import { getDb } from "./queries/connection";
 import { businesses, userBusinesses, users, locations, dailySales, expenses, bills, accounts, businessDocuments, businessLogos, customerAccounts, type InsertCustomerAccount } from "@db/schema";
 import { eq, and, isNull, sql } from "drizzle-orm";
@@ -21,6 +23,11 @@ import {
   quotaLabel,
   syncTrialState,
 } from "./lib/subscriptions";
+
+// Billing, platform status and partner terms; an owner does not set these.
+const PLATFORM_ONLY_FIELDS = [
+  "plan", "isActive", "isWhiteLabel", "whiteLabelDomain", "partnerId", "revSharePercent", "accountId",
+] as const;
 
 function generateReferralCode(): string {
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -125,12 +132,19 @@ export const businessesRouter = createRouter({
 
   getByAccountId: authedQuery
     .input(z.object({ accountId: z.string() }))
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
       const db = getDb();
-      const row = await db.select().from(businesses)
-        .where(and(eq(businesses.accountId, input.accountId.toUpperCase()), isNull(businesses.deletedAt)))
-        .limit(1);
-      return row[0] ?? null;
+      const [row] = await db
+        .select({ id: businesses.id, accountId: businesses.accountId, name: businesses.name })
+        .from(businesses)
+        .innerJoin(userBusinesses, eq(userBusinesses.businessId, businesses.id))
+        .where(and(
+          eq(userBusinesses.userId, ctx.user!.id),
+          eq(userBusinesses.isActive, true),
+          eq(businesses.accountId, input.accountId.toUpperCase()),
+          isNull(businesses.deletedAt),
+        )).limit(1);
+      return row ?? null;
     }),
 
   myTier: authedQuery.query(async ({ ctx }) => {
@@ -326,8 +340,14 @@ export const businessesRouter = createRouter({
   createDemo: authedQuery
     .mutation(async ({ ctx }) => {
       const db = getDb();
-      const existing = await db.select().from(businesses)
-        .where(and(eq(businesses.isDemo, true), isNull(businesses.deletedAt))).limit(1);
+      const existing = await db.select({ id: businesses.id, accountId: businesses.accountId }).from(businesses)
+        .innerJoin(userBusinesses, eq(userBusinesses.businessId, businesses.id))
+        .where(and(
+          eq(userBusinesses.userId, ctx.user!.id),
+          eq(userBusinesses.isActive, true),
+          eq(businesses.isDemo, true),
+          isNull(businesses.deletedAt),
+        )).limit(1);
       if (existing.length > 0) return { id: existing[0].id, accountId: existing[0].accountId, success: true, message: "Demo already exists" };
 
       const accountId = generateAccountId("Demo");
@@ -396,9 +416,16 @@ export const businessesRouter = createRouter({
       revSharePercent: z.string().optional(),
       accountId: z.string().max(100).optional(),
     }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const db = getDb();
       const { id, ...updates } = input;
+      if (!isPlatformAdmin(ctx.user)) {
+        await requireBusinessPermission(ctx.user!, id, PERMISSIONS.BUSINESS_MANAGE);
+        const reserved = PLATFORM_ONLY_FIELDS.filter((field) => updates[field] !== undefined);
+        if (reserved.length > 0) {
+          throw new TRPCError({ code: "FORBIDDEN", message: `Only the platform administrator can change: ${reserved.join(", ")}` });
+        }
+      }
       if (updates.accountId) {
         const existing = await db.select().from(businesses)
           .where(and(eq(businesses.accountId, updates.accountId), sql`${businesses.id} <> ${id}`))
@@ -411,7 +438,8 @@ export const businessesRouter = createRouter({
 
   delete: businessManage
     .input(z.object({ id: z.number() }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
+      await requireBusinessPermission(ctx.user!, input.id, PERMISSIONS.BUSINESS_MANAGE);
       const db = getDb();
       const [biz] = await db.select().from(businesses).where(eq(businesses.id, input.id)).limit(1);
       if (!biz) throw new Error("Business not found");
@@ -544,7 +572,11 @@ export const businessesRouter = createRouter({
       const junctions = await db.select().from(userBusinesses).where(and(eq(userBusinesses.businessId, input.businessId), eq(userBusinesses.isActive, true)));
       if (junctions.length === 0) return [];
       const userIds = junctions.map(j => j.userId);
-      const rows = await db.select().from(users).where(sql`${users.id} IN (${sql.join(userIds.map(id => sql`${id}`), sql`, `)})`);
+      const rows = await db.select({
+        id: users.id, name: users.name, username: users.username, email: users.email, phone: users.phone,
+        avatar: users.avatar, role: users.role, userType: users.userType, isActive: users.isActive,
+        createdAt: users.createdAt, lastSignInAt: users.lastSignInAt,
+      }).from(users).where(sql`${users.id} IN (${sql.join(userIds.map(id => sql`${id}`), sql`, `)})`);
       return rows.map(u => ({ ...u, businessRole: junctions.find(jx => jx.userId === u.id)?.role ?? "admin" }));
     }),
 
@@ -608,7 +640,6 @@ export const businessesRouter = createRouter({
       return {
         valid: true,
         businessName: row[0].name,
-        accountId: row[0].accountId,
         discount: "10% off first month",
       };
     }),
@@ -623,6 +654,7 @@ export const businessesRouter = createRouter({
       notes: z.string().optional(),
     }))
     .mutation(async ({ input, ctx }) => {
+      await requireBusinessPermission(ctx.user!, input.businessId, PERMISSIONS.BUSINESS_MANAGE);
       const db = getDb();
       const [doc] = await db.insert(businessDocuments).values({
         businessId: input.businessId,
@@ -638,7 +670,8 @@ export const businessesRouter = createRouter({
 
   getDocuments: businessManage
     .input(z.object({ businessId: z.number() }))
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
+      await requireBusinessPermission(ctx.user!, input.businessId, PERMISSIONS.BUSINESS_MANAGE);
       const db = getDb();
       return db.select({
         id: businessDocuments.id,
@@ -729,10 +762,14 @@ export const businessesRouter = createRouter({
 
   deleteDocument: businessManage
     .input(z.object({ id: z.number() }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const db = getDb();
+      const [doc] = await db.select({ businessId: businessDocuments.businessId }).from(businessDocuments)
+        .where(eq(businessDocuments.id, input.id)).limit(1);
+      if (!doc) throw new TRPCError({ code: "FORBIDDEN", message: "Document not found" });
+      await requireBusinessPermission(ctx.user!, doc.businessId, PERMISSIONS.BUSINESS_MANAGE);
       await db.update(businessDocuments).set({ deletedAt: new Date() })
-        .where(eq(businessDocuments.id, input.id));
+        .where(and(eq(businessDocuments.id, input.id), eq(businessDocuments.businessId, doc.businessId)));
       return { success: true };
     }),
 

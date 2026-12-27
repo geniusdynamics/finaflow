@@ -1,10 +1,23 @@
 import { z } from "zod";
 import { createRouter, authedQuery, ownerQuery, getCurrentBusinessLocationIds, getRolePermissionsWithCache, PERMISSIONS } from "./middleware";
+import { TRPCError } from "@trpc/server";
+import { assertBusinessMember, type Caller } from "./lib/tenant-scope";
 import { getDb } from "./queries/connection";
 import { dailySales, expenses, bills, accounts, mpesaTransactions, mobileWalletTransactions, recurringBillTemplates, payrollPeriods } from "@db/schema";
 import { eq, and, isNull, sql, desc } from "drizzle-orm";
 import { d, Decimal } from "./lib/decimal";
 import { resetBusinessTransactions, validatePreReset, createResetSnapshot } from "./lib/business-reset";
+
+/** Wiping the books needs ownership of this business; a global owner role or a partner allocation is not enough. */
+async function requireBusinessOwner(user: Caller & { accessSource?: string }): Promise<number> {
+  const businessId = user.currentBusiness?.id ?? user.currentBusinessId;
+  if (!businessId) throw new Error("No active business available.");
+  const { role } = await assertBusinessMember(user, businessId);
+  if (user.accessSource === "allocated" || role !== "owner") {
+    throw new TRPCError({ code: "FORBIDDEN", message: "Only an owner of this business can reset its transactions" });
+  }
+  return businessId;
+}
 
 export const dashboardRouter = createRouter({
   summary: authedQuery
@@ -331,10 +344,7 @@ export const dashboardRouter = createRouter({
 
   resetValidation: ownerQuery
     .query(async ({ ctx }) => {
-      const businessId = ctx.user?.currentBusiness?.id ?? ctx.user?.currentBusinessId;
-      if (!businessId) {
-        throw new Error("No active business available.");
-      }
+      const businessId = await requireBusinessOwner(ctx.user!);
       const validation = await validatePreReset({ db: getDb(), businessId });
       const snapshot = await createResetSnapshot({ db: getDb(), businessId });
       const totalRecords = Object.values(snapshot.tableCounts).reduce((s, c) => s + c, 0);
@@ -348,10 +358,7 @@ export const dashboardRouter = createRouter({
 
   resetAllTransactions: ownerQuery
     .mutation(async ({ ctx }) => {
-      const businessId = ctx.user?.currentBusiness?.id ?? ctx.user?.currentBusinessId;
-      if (!businessId) {
-        throw new Error("No active business available for reset.");
-      }
+      const businessId = await requireBusinessOwner(ctx.user!);
 
       const db = getDb();
       const userId = ctx.user!.id;

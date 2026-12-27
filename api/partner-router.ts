@@ -2,9 +2,9 @@
 // ABOUTME: Keeps invite generation, claim, revoke, and allocation listings consistent with business access rows.
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
-import { createRouter, authedQuery } from "./middleware";
+import { createRouter, authedQuery, adminProcedure } from "./middleware";
 import { getDb } from "./queries/connection";
-import { allocationInvites, businesses, partnerAllocations, partnerCommissions, userBusinesses, users } from "@db/schema";
+import { allocationInvites, businesses, customerAccounts, partnerAllocations, partnerCommissions, userBusinesses, users } from "@db/schema";
 import { and, desc, eq, isNull, or, sql } from "drizzle-orm";
 import { logAudit } from "./lib/audit";
 import { RIGHTS_PROFILES, generateAllocationCode } from "./lib/partner-allocations";
@@ -30,6 +30,22 @@ function canUsePartnerAllocationUi(user: { role?: string; userType?: unknown; is
   return user.userType === "partner" || user.role === "admin" || Boolean(user.isSuperAdmin);
 }
 
+/**
+ * The account whose businesses the caller may share. It is the caller's own account, never the one
+ * of the business they are switched into, and an allocated partner cannot act for the client.
+ */
+async function requireOwnAccountRef(user: { accessSource?: string; accountId?: string | null } | undefined): Promise<number> {
+  if (user?.accessSource === "allocated") {
+    throw new TRPCError({ code: "FORBIDDEN", message: "Partners cannot manage access to a client business" });
+  }
+  const [account] = user?.accountId
+    ? await getDb().select({ id: customerAccounts.id }).from(customerAccounts)
+      .where(and(eq(customerAccounts.accountId, user.accountId), isNull(customerAccounts.deletedAt))).limit(1)
+    : [];
+  if (!account) throw new Error("No owner account context available");
+  return account.id;
+}
+
 export const partnerRouter = createRouter({
   generateInvite: authedQuery
     .input(generateAllocationInviteInputSchema)
@@ -38,10 +54,7 @@ export const partnerRouter = createRouter({
         throw new TRPCError({ code: "FORBIDDEN", message: "Owner or admin access required" });
       }
       const db = getDb();
-      const ownerAccountId = ctx.user?.accountRefId ?? ctx.user?.currentBusiness?.accountRefId;
-      if (!ownerAccountId) {
-        throw new Error("No owner account context available");
-      }
+      const ownerAccountId = await requireOwnAccountRef(ctx.user);
 
       const [ownedBusiness] = await db.select({
         id: businesses.id,
@@ -175,10 +188,7 @@ export const partnerRouter = createRouter({
         throw new TRPCError({ code: "FORBIDDEN", message: "Owner or admin access required" });
       }
       const db = getDb();
-      const ownerAccountId = ctx.user?.accountRefId ?? ctx.user?.currentBusiness?.accountRefId;
-      if (!ownerAccountId) {
-        throw new Error("No owner account context available");
-      }
+      const ownerAccountId = await requireOwnAccountRef(ctx.user);
 
       const revoked = await db.transaction(async (tx) => {
         const [allocation] = await tx.select().from(partnerAllocations).where(and(
@@ -332,12 +342,9 @@ export const partnerRouter = createRouter({
     }),
 
   // Calculate commissions for a period
-  calculate: authedQuery
+  calculate: adminProcedure
     .input(z.object({ year: z.number(), month: z.number() }))
-    .mutation(async ({ input, ctx }) => {
-      if (!canManageAllocations(ctx.user ?? {})) {
-        throw new TRPCError({ code: "FORBIDDEN", message: "Owner or admin access required" });
-      }
+    .mutation(async ({ input }) => {
       const db = getDb();
       // Find all partner-linked businesses
       const partnerBizs = await db.select().from(businesses).where(and(sql`${businesses.partnerId} IS NOT NULL`, isNull(businesses.deletedAt)));

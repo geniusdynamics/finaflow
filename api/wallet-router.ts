@@ -9,6 +9,7 @@ import { mobileWalletTransactions, mobileWalletProviders, mobileWalletDailyLedge
 import { eq, and, isNull, desc, sql, getTableColumns } from "drizzle-orm";
 import { walletRegistry } from "./lib/mobile-wallet/provider-registry";
 import { statementsRouter } from "./statements-router";
+import { requireOwnAccount, requireUsableCategory } from "./lib/record-scope";
 
 export const walletRouter = createRouter({
 
@@ -131,6 +132,7 @@ export const walletRouter = createRouter({
         offset: z.number().optional(),
       }))
       .query(async ({ input, ctx }) => {
+        if (input?.locationId) await requireAuthorizedLocation(ctx, input.locationId);
         try {
           const db = getDb();
           const conditions = [isNull(mobileWalletTransactions.deletedAt)];
@@ -181,6 +183,7 @@ export const walletRouter = createRouter({
         dateTo: z.string().optional(),
       }))
       .query(async ({ input, ctx }) => {
+        if (input?.locationId) await requireAuthorizedLocation(ctx, input.locationId);
         try {
           const db = getDb();
         const conditions = [isNull(mobileWalletTransactions.deletedAt)];
@@ -191,9 +194,8 @@ export const walletRouter = createRouter({
           conditions.push(eq(mobileWalletTransactions.locationId, input.locationId));
         } else {
           const locIds = await getCurrentBusinessLocationIds(ctx);
-          if (locIds.length > 0) {
-            conditions.push(sql`${mobileWalletTransactions.locationId} IN (${sql.join(locIds.map(id => sql`${id}`), sql`, `)})`);
-          }
+          if (locIds.length === 0) return { summary: { totalIn: "0", totalOut: "0", totalFees: "0", countIn: 0, countOut: 0 }, feesByType: [], topRecipients: [] };
+          conditions.push(sql`${mobileWalletTransactions.locationId} IN (${sql.join(locIds.map(id => sql`${id}`), sql`, `)})`);
         }
         if (input?.dateFrom && input?.dateTo) {
           conditions.push(sql`${mobileWalletTransactions.txnDate} BETWEEN ${input.dateFrom} AND ${input.dateTo}`);
@@ -235,12 +237,7 @@ export const walletRouter = createRouter({
         const db = getDb();
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const importedBy = (ctx as any).user?.id ?? 1;
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const businessId = (ctx as any).user?.currentBusiness?.id ?? (ctx as any).user?.currentBusinessId;
-
-        const location = await db.select().from(locations).where(eq(locations.id, input.locationId)).limit(1);
-        if (location.length === 0) throw new Error("Location not found");
-        if (location[0].businessId !== businessId) throw new Error("Location does not belong to your current business");
+        await requireAuthorizedLocation(ctx, input.locationId);
 
         const provider = walletRegistry.get(input.provider);
         if (!provider.parseSms) throw new Error(`Provider ${input.provider} does not support SMS import`);
@@ -362,7 +359,8 @@ export const walletRouter = createRouter({
 
     previewSms: walletQuery
       .input(z.object({ locationId: z.number(), provider: z.string(), smsText: z.string() }))
-      .query(async ({ input }) => {
+      .query(async ({ input, ctx }) => {
+        await requireAuthorizedLocation(ctx, input.locationId);
         const provider = walletRegistry.get(input.provider);
         if (!provider.parseSms) throw new Error(`Provider ${input.provider} does not support SMS import`);
         const parsed = await provider.parseSms(input.smsText);
@@ -404,6 +402,7 @@ export const walletRouter = createRouter({
 
         await requireAuthorizedLocation(ctx, input.locationId);
         const txn = await requireAuthorizedEntity(ctx, mobileWalletTransactions, input.walletTxnId);
+        await requireUsableCategory(ctx, input.categoryId);
 
         if (input.supplierId) {
           await requireAuthorizedBusinessEntity(ctx, suppliers, input.supplierId);
@@ -462,7 +461,9 @@ export const walletRouter = createRouter({
         const txn = await requireAuthorizedEntity(ctx, mobileWalletTransactions, input.walletTxnId);
         if (txn.txnType !== "topup") throw new Error("Only topup transactions can be linked to a bank account");
 
-        const acct = await requireAuthorizedBusinessEntity(ctx, accounts, input.sourceAccountId);
+        const acct = await requireOwnAccount(ctx, input.sourceAccountId);
+        // Both accounts are checked before the first write.
+        const destination = input.destinationAccountId ? await requireOwnAccount(ctx, input.destinationAccountId) : null;
 
         const topupAmount = Math.abs(parseFloat(txn.amount));
         const fee = parseFloat(txn.txnFee);
@@ -500,9 +501,8 @@ export const walletRouter = createRouter({
 
         await db.update(accounts).set({ currentBalance: newBal }).where(eq(accounts.id, input.sourceAccountId));
 
-        if (input.destinationAccountId) {
-          const destAcct = await requireAuthorizedBusinessEntity(ctx, accounts, input.destinationAccountId);
-          const destOldBal = parseFloat(destAcct.currentBalance);
+        if (destination && input.destinationAccountId) {
+          const destOldBal = parseFloat(destination.currentBalance);
           const destNewBal = (destOldBal + topupAmount).toFixed(2);
           await db.insert(ledgerEntries).values({
             accountId: input.destinationAccountId,
@@ -547,6 +547,7 @@ export const walletRouter = createRouter({
         dateTo: z.string().optional(),
       }))
       .query(async ({ input, ctx }) => {
+        if (input?.locationId) await requireAuthorizedLocation(ctx, input.locationId);
         try {
           const db = getDb();
           const conditions = [isNull(mobileWalletDailyLedger.deletedAt)];
@@ -558,9 +559,8 @@ export const walletRouter = createRouter({
             conditions.push(eq(mobileWalletDailyLedger.locationId, input.locationId));
           } else {
             const locIds = await getCurrentBusinessLocationIds(ctx);
-            if (locIds.length > 0) {
-              conditions.push(sql`${mobileWalletDailyLedger.locationId} IN (${sql.join(locIds.map(id => sql`${id}`), sql`, `)})`);
-            }
+            if (locIds.length === 0) return [];
+            conditions.push(sql`${mobileWalletDailyLedger.locationId} IN (${sql.join(locIds.map(id => sql`${id}`), sql`, `)})`);
           }
           if (input?.dateFrom && input?.dateTo) {
             conditions.push(sql`${mobileWalletDailyLedger.ledgerDate} BETWEEN ${input.dateFrom} AND ${input.dateTo}`);

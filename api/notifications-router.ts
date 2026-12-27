@@ -3,6 +3,7 @@
 // ABOUTME: state machine (highlighted → faded → re-highlighted) and automatic
 // ABOUTME: clearance on action completion (bill payment, manual clear-all, etc.).
 import { z } from "zod";
+import { TRPCError } from "@trpc/server";
 import { createRouter, authedQuery, getCurrentBusinessLocationIds, getRolePermissionsWithCache, PERMISSIONS } from "./middleware";
 import { getDb } from "./queries/connection";
 import { notifications, bills } from "@db/schema";
@@ -206,12 +207,14 @@ export const notificationsRouter = createRouter({
   // Mark as read
   markRead: authedQuery
     .input(z.object({ id: z.number() }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const db = getDb();
-      await db
+      const updated = await db
         .update(notifications)
         .set({ isRead: true })
-        .where(eq(notifications.id, input.id));
+        .where(and(eq(notifications.id, input.id), eq(notifications.userId, ctx.user!.id)))
+        .returning({ id: notifications.id });
+      if (updated.length === 0) throw new TRPCError({ code: "NOT_FOUND", message: "Notification not found" });
       return { success: true };
     }),
 
@@ -510,9 +513,12 @@ export const notificationsRouter = createRouter({
   // Delete notification (hard delete — used by tests/admin only)
   delete: authedQuery
     .input(z.object({ id: z.number() }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const db = getDb();
-      await db.delete(notifications).where(eq(notifications.id, input.id));
+      const removed = await db.delete(notifications)
+        .where(and(eq(notifications.id, input.id), eq(notifications.userId, ctx.user!.id)))
+        .returning({ id: notifications.id });
+      if (removed.length === 0) throw new TRPCError({ code: "NOT_FOUND", message: "Notification not found" });
       return { success: true };
     }),
 

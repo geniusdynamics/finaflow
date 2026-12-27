@@ -29,7 +29,7 @@ export function Profile() {
   const profileUser = isOwnProfile ? currentUser : viewedUser;
 
   const [editForm, setEditForm] = useState({ username: "", name: "", email: "", phone: "" });
-  const [pwForm, setPwForm] = useState({ userId: 0, newPassword: "", confirmPassword: "" });
+  const [pwForm, setPwForm] = useState({ userId: 0, currentPassword: "", newPassword: "", confirmPassword: "" });
   const [pwOpen, setPwOpen] = useState(false);
   const [formDirty, setFormDirty] = useState(false);
   const [accountIdCopied, setAccountIdCopied] = useState(false);
@@ -50,13 +50,13 @@ export function Profile() {
     onSuccess: () => {
       toast.success("Password changed. Sign in again with your new password.");
       setPwOpen(false);
-      setPwForm({ userId: 0, newPassword: "", confirmPassword: "" });
+      setPwForm({ userId: 0, currentPassword: "", newPassword: "", confirmPassword: "" });
     },
     onError: (err) => toast.error(err.message),
   });
 
   const openPwDialog = () => {
-    setPwForm({ userId: profileUser?.id ?? 0, newPassword: "", confirmPassword: "" });
+    setPwForm({ userId: profileUser?.id ?? 0, currentPassword: "", newPassword: "", confirmPassword: "" });
     setPwOpen(true);
   };
 
@@ -197,10 +197,29 @@ export function Profile() {
                             toast.error("Password must be at least 8 characters");
                             return;
                           }
-                          changePassword.mutate({ userId: pwForm.userId, newPassword: pwForm.newPassword });
+                          if (!pwForm.currentPassword) {
+                            toast.error("Enter your current password");
+                            return;
+                          }
+                          changePassword.mutate({
+                            userId: pwForm.userId,
+                            currentPassword: pwForm.currentPassword,
+                            newPassword: pwForm.newPassword,
+                          });
                         }}
                         className="space-y-4"
                       >
+                        <div className="space-y-1.5">
+                          <Label htmlFor="pw-current">Current Password</Label>
+                          <Input
+                            id="pw-current"
+                            type="password"
+                            placeholder="Current password"
+                            value={pwForm.currentPassword}
+                            onChange={(e) => setPwForm(p => ({ ...p, currentPassword: e.target.value }))}
+                            required
+                          />
+                        </div>
                         <div className="space-y-1.5">
                           <Label htmlFor="pw-new">New Password</Label>
                           <Input

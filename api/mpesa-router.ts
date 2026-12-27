@@ -6,6 +6,7 @@ import { getDb } from "./queries/connection";
 import { mobileWalletTransactions, expenses, suppliers, accounts, ledgerEntries, locations } from "@db/schema";
 import { eq, and, isNull, desc, sql } from "drizzle-orm";
 import { walletRegistry } from "./lib/mobile-wallet/provider-registry";
+import { requireOwnAccount, requireUsableCategory } from "./lib/record-scope";
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function mapToOldFormat(t: any) {
   const amount = parseFloat(t.amount);
@@ -59,6 +60,7 @@ export const mpesaRouter = createRouter({
       const conditions = [eq(mobileWalletTransactions.provider, "mpesa"), isNull(mobileWalletTransactions.deletedAt)];
 
       if (input?.locationId) {
+        await requireAuthorizedLocation(ctx, input.locationId);
         conditions.push(eq(mobileWalletTransactions.locationId, input.locationId));
       } else {
         const locIds = await getCurrentBusinessLocationIds(ctx);
@@ -95,12 +97,12 @@ export const mpesaRouter = createRouter({
       const conditions = [eq(mobileWalletTransactions.provider, "mpesa"), isNull(mobileWalletTransactions.deletedAt)];
 
       if (input?.locationId) {
+        await requireAuthorizedLocation(ctx, input.locationId);
         conditions.push(eq(mobileWalletTransactions.locationId, input.locationId));
       } else {
         const locIds = await getCurrentBusinessLocationIds(ctx);
-        if (locIds.length > 0) {
-          conditions.push(sql`${mobileWalletTransactions.locationId} IN (${sql.join(locIds.map(id => sql`${id}`), sql`, `)})`);
-        }
+        if (locIds.length === 0) return { summary: mapStatsRow({}), feesByType: [], topRecipients: [] };
+        conditions.push(sql`${mobileWalletTransactions.locationId} IN (${sql.join(locIds.map(id => sql`${id}`), sql`, `)})`);
       }
       if (input?.dateFrom && input?.dateTo) {
         conditions.push(sql`${mobileWalletTransactions.txnDate} BETWEEN ${input.dateFrom} AND ${input.dateTo}`);
@@ -139,12 +141,7 @@ export const mpesaRouter = createRouter({
          const db = getDb();
  // eslint-disable-next-line @typescript-eslint/no-explicit-any
          const importedBy = (ctx as any).user?.id ?? 1;
- // eslint-disable-next-line @typescript-eslint/no-explicit-any
-         const businessId = (ctx as any).user?.currentBusiness?.id ?? (ctx as any).user?.currentBusinessId;
- 
-         const location = await db.select().from(locations).where(eq(locations.id, input.locationId)).limit(1);
-         if (location.length === 0) throw new Error("Location not found");
-         if (location[0].businessId !== businessId) throw new Error("Location does not belong to your current business");
+         await requireAuthorizedLocation(ctx, input.locationId);
  
          const provider = walletRegistry.get("mpesa");
          if (!provider.parseSms) throw new Error("M-PESA provider does not support SMS import");
@@ -289,6 +286,7 @@ export const mpesaRouter = createRouter({
 
       await requireAuthorizedLocation(ctx, input.locationId);
       const txn = await requireAuthorizedEntity(ctx, mobileWalletTransactions, input.mpesaTxnId);
+      await requireUsableCategory(ctx, input.categoryId);
 
       if (input.supplierId) {
         await requireAuthorizedBusinessEntity(ctx, suppliers, input.supplierId);
@@ -344,12 +342,11 @@ export const mpesaRouter = createRouter({
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const userId = (ctx as any).user?.id ?? 1;
 
-      const txn = await db.select().from(mobileWalletTransactions).where(eq(mobileWalletTransactions.id, input.mpesaTxnId)).limit(1);
-      if (!txn[0]) throw new Error("Wallet transaction not found");
+      const txn = [await requireAuthorizedEntity(ctx, mobileWalletTransactions, input.mpesaTxnId) as typeof mobileWalletTransactions.$inferSelect];
       if (txn[0].txnType !== "topup") throw new Error("Only topup transactions can be linked to a bank account");
 
-      const acct = await db.select().from(accounts).where(eq(accounts.id, input.sourceAccountId)).limit(1);
-      if (!acct[0]) throw new Error("Source account not found");
+      const acct = [await requireOwnAccount(ctx, input.sourceAccountId)];
+      if (input.destinationAccountId) await requireOwnAccount(ctx, input.destinationAccountId);
 
       const topupAmount = Math.abs(parseFloat(txn[0].amount));
       const fee = parseFloat(txn[0].txnFee);

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { createRouter, billQuery, billAccess, billCreate, billPay, getCurrentBusinessLocationIds, getRolePermissionsWithCache, requireAuthorizedLocation, requireAuthorizedEntity, PERMISSIONS } from "./middleware";
+import { createRouter, billQuery, billAccess, billCreate, billPay, getCurrentBusinessLocationIds, getRolePermissionsWithCache, requireAuthorizedLocation, requireAuthorizedEntity, requireAuthorizedBusinessEntity, PERMISSIONS } from "./middleware";
 import { getDb } from "./queries/connection";
 import { bills, billPayments, billItems, masterItems, suppliers, accounts, ledgerEntries, recurringBillTemplates, attachments, locations, expenseCategories, debts } from "@db/schema";
 import { eq, and, or, isNull, desc, sql, inArray } from "drizzle-orm";
@@ -9,6 +9,7 @@ import { ensureSystemAccount } from "./lib/accounting-accounts";
 import { getExpenseAccountSubType } from "./lib/accounting-maps";
 import { reverseLedgerEntriesForTransaction } from "./lib/accounting-reversal";
 import { payBill } from "./lib/bill-payment";
+import { requireOwnAccount, requireUsableCategory } from "./lib/record-scope";
 import { clearNotificationsForBill } from "./lib/notification-clearance";
 import { triggerBillPaid } from "./lib/webhook-triggers";
 import type { DbClient } from "./lib/account-subscriptions";
@@ -35,7 +36,7 @@ export async function getLiabilityAccountForRecurring(
   
   if (customLiabilityAccountId) {
     const account = await db.select().from(accounts).where(
-      and(eq(accounts.id, customLiabilityAccountId), isNull(accounts.deletedAt))
+      and(eq(accounts.id, customLiabilityAccountId), eq(accounts.businessId, businessId), isNull(accounts.deletedAt))
     ).limit(1);
     if (account[0]) return account[0].id;
   }
@@ -65,7 +66,7 @@ export async function getLiabilityAccountForRecurring(
   
   if (targetAccountCode) {
     const account = await db.select().from(accounts).where(
-      and(eq(accounts.accountCode, targetAccountCode), isNull(accounts.deletedAt))
+      and(eq(accounts.accountCode, targetAccountCode), eq(accounts.businessId, businessId), isNull(accounts.deletedAt))
     ).limit(1);
     if (account[0]) return account[0].id;
   }
@@ -79,6 +80,15 @@ export async function getLiabilityAccountForRecurring(
   ).limit(1);
   
   return apAccount[0]?.id || null;
+}
+
+type Ctx = Parameters<typeof requireOwnAccount>[0];
+
+/** Every other record a bill points at must belong to the caller's business too. */
+async function requireBillReferences(ctx: Ctx, input: { supplierId?: number; categoryId?: number; liabilityAccountId?: number }) {
+  if (input.supplierId) await requireAuthorizedBusinessEntity(ctx, suppliers, input.supplierId);
+  if (input.categoryId) await requireUsableCategory(ctx, input.categoryId);
+  if (input.liabilityAccountId) await requireOwnAccount(ctx, input.liabilityAccountId);
 }
 
 export const billPaymentInputSchema = z.object({
@@ -186,6 +196,7 @@ export const billsRouter = createRouter({
       const enteredBy = ctx.user?.id ?? 1;
 
       await requireAuthorizedLocation(ctx, input.locationId);
+      await requireBillReferences(ctx, input);
 
       const [location] = await db.select().from(locations).where(eq(locations.id, input.locationId)).limit(1);
       if (!location) {
@@ -309,6 +320,7 @@ export const billsRouter = createRouter({
       const enteredBy = (ctx as any).user?.id ?? 1;
 
       const bill = await requireAuthorizedEntity(ctx, bills, input.billId);
+      await requireBillReferences(ctx, { liabilityAccountId: input.liabilityAccountId });
 
       if (input.accountId) {
         const acct = await requireAuthorizedEntity(ctx, accounts, input.accountId);
@@ -581,6 +593,7 @@ await reverseLedgerEntriesForTransaction({
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
       await requireAuthorizedEntity(ctx, bills, input.billId);
+      await requireBillReferences(ctx, { categoryId: input.categoryId });
       const [result] = await db.insert(billItems).values({
         billId: input.billId, itemName: input.itemName,
         quantity: input.quantity, unitPrice: input.unitPrice,
@@ -666,6 +679,7 @@ await reverseLedgerEntriesForTransaction({
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
       await requireAuthorizedLocation(ctx, input.locationId);
+      await requireBillReferences(ctx, input);
       
       const loc = await db.select().from(locations).where(eq(locations.id, input.locationId)).limit(1);
       const businessId = loc[0]?.businessId;
@@ -699,6 +713,7 @@ await reverseLedgerEntriesForTransaction({
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
       await requireAuthorizedEntity(ctx, recurringBillTemplates, input.id);
+      await requireBillReferences(ctx, input);
       const { id, ...updates } = input;
       await db.update(recurringBillTemplates).set({
 // eslint-disable-next-line @typescript-eslint/no-explicit-any

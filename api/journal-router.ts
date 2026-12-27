@@ -1,17 +1,20 @@
 import { z } from "zod";
+import { TRPCError } from "@trpc/server";
 import {
   createRouter,
   accountManage,
   accountManageOrApiKey,
-  getCurrentBusinessLocationIds,
 } from "./middleware";
 import { getDb } from "./queries/connection";
-import { journalEntries, journalLines, accounts, locations, userBusinesses } from "@db/schema";
+import { journalEntries, journalLines, accounts } from "@db/schema";
 import { and, asc, eq, isNull, isNotNull } from "drizzle-orm";
 import { logAudit } from "./lib/audit";
 import { dispatchWebhook } from "./lib/webhook-dispatcher";
 import type { JournalLineInput } from "./lib/journal";
+import { hasScope } from "./lib/api-scopes";
+import { requireCurrentBusiness, requireOwnBusiness } from "./lib/record-scope";
 import {
+  assertJournalAccounts,
   createJournalEntry,
   getJournalEntryWithLines,
   getJournalEntries,
@@ -46,6 +49,16 @@ async function fetchCoaRows(db: Db, businessId: number) {
     .orderBy(asc(accounts.accountCode), asc(accounts.name));
 }
 
+/** The entry, only when it belongs to the caller's current business. */
+async function requireOwnEntry(ctx: Parameters<typeof requireOwnBusiness>[0], id: number, businessId: number) {
+  await requireOwnBusiness(ctx, businessId);
+  const [entry] = await getDb().select().from(journalEntries)
+    .where(and(eq(journalEntries.id, id), eq(journalEntries.businessId, businessId), isNull(journalEntries.deletedAt)))
+    .limit(1);
+  if (!entry) throw new TRPCError({ code: "NOT_FOUND", message: "Journal entry not found" });
+  return entry;
+}
+
 export const journalRouter = createRouter({
   list: accountManage
     .input(
@@ -60,8 +73,8 @@ export const journalRouter = createRouter({
         isPosted: z.boolean().optional(),
       })
     )
-    .query(async ({ input }) => {
-
+    .query(async ({ input, ctx }) => {
+      await requireOwnBusiness(ctx, input.businessId);
       const result = await getJournalEntries({
         businessId: input.businessId,
         page: input.page,
@@ -83,8 +96,8 @@ export const journalRouter = createRouter({
         businessId: z.number(),
       })
     )
-    .query(async ({ input }) => {
-
+    .query(async ({ input, ctx }) => {
+      await requireOwnEntry(ctx, input.id, input.businessId);
       return getJournalEntryWithLines(input.id);
     }),
 
@@ -111,11 +124,15 @@ export const journalRouter = createRouter({
       })
     )
     .mutation(async ({ input, ctx }) => {
-      // Machine keys may only write within their own business tenant.
-      if (ctx.apiKey && !ctx.user && input.businessId !== ctx.apiKey.businessId) {
-        throw new Error("API key cannot create journal entries for another business");
+      // A machine key writes only within its own business; a signed-in user only within the current one.
+      const businessId = input.businessId;
+      if (ctx.apiKey && hasScope(ctx.apiKey.scopes, "journal:write")) {
+        if (businessId !== ctx.apiKey.businessId) {
+          throw new TRPCError({ code: "FORBIDDEN", message: "API key cannot create journal entries for another business" });
+        }
+      } else {
+        await requireOwnBusiness(ctx, businessId);
       }
-      const businessId = ctx.apiKey && !ctx.user ? ctx.apiKey.businessId : input.businessId;
 
       const lines: JournalLineInput[] = input.lines.map((line) => ({
         accountId: line.accountId,
@@ -184,27 +201,24 @@ export const journalRouter = createRouter({
           .optional(),
       })
     )
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const db = getDb();
-      
-
-      const entry = await db.query.journalEntries.findFirst({
-        where: (je, { eq, and, isNull }) =>
-          and(eq(je.id, input.id), isNull(je.deletedAt)),
-      });
-
-      if (!entry) throw new Error("Journal entry not found");
+      const entry = await requireOwnEntry(ctx, input.id, input.businessId);
       if (entry.isPosted) throw new Error("Cannot edit a posted journal entry");
+      if (input.lines) await assertJournalAccounts(input.businessId, input.lines);
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const updates: any = {};
       if (input.entryDate) updates.entryDate = input.entryDate;
       if (input.description) updates.description = input.description;
       if (input.reference !== undefined) updates.reference = input.reference;
 
-      await db
-        .update(journalEntries)
-        .set(updates)
-        .where(eq(journalEntries.id, input.id));
+      // Only the lines may be changing.
+      if (Object.keys(updates).length > 0) {
+        await db
+          .update(journalEntries)
+          .set(updates)
+          .where(and(eq(journalEntries.id, input.id), eq(journalEntries.businessId, input.businessId)));
+      }
 
       if (input.lines) {
         await db
@@ -236,7 +250,7 @@ export const journalRouter = createRouter({
       })
     )
     .mutation(async ({ input, ctx }) => {
-      
+      await requireOwnEntry(ctx, input.id, input.businessId);
       await postJournalEntry(input.id, ctx.user.id);
       return { success: true };
     }),
@@ -249,7 +263,7 @@ export const journalRouter = createRouter({
       })
     )
     .mutation(async ({ input, ctx }) => {
-      
+      await requireOwnEntry(ctx, input.id, input.businessId);
       await unpostJournalEntry(input.id, ctx.user.id);
       return { success: true };
     }),
@@ -262,7 +276,7 @@ export const journalRouter = createRouter({
       })
     )
     .mutation(async ({ input, ctx }) => {
-      
+      await requireOwnEntry(ctx, input.id, input.businessId);
       const reversal = await reverseJournalEntry(input.id, ctx.user.id);
       return reversal;
     }),
@@ -275,8 +289,8 @@ export const journalRouter = createRouter({
         sourceId: z.number(),
       })
     )
-    .query(async ({ input }) => {
-
+    .query(async ({ input, ctx }) => {
+      await requireOwnBusiness(ctx, input.businessId);
       const entries = await getJournalEntries({
         businessId: input.businessId,
         sourceType: input.sourceType,
@@ -287,75 +301,14 @@ export const journalRouter = createRouter({
     }),
 
   /**
-   * Returns all active Chart-of-Accounts entries for the current user's business.
-   * Excludes operational accounts (cash/wallet/bank), which are managed by the
-   * transfer module. Used by the manual journal entry form's account selector.
-   *
-   * Resolves the target business by, in order:
-   *   1. The `businessId` argument if supplied
-   *   2. `ctx.user.currentBusinessId`
-   *   3. The first business the user is a member of (userBusinesses)
-   *   4. The first business a non-deleted location belongs to
-   * If the resolved business has no CoA entries yet, falls back to the first
-   * business the user is authorized for that does have entries — so an admin
-   * whose default business was just created can still see the existing CoA.
+   * Returns the active Chart-of-Accounts entries of the current business for the manual journal
+   * entry form. Operational accounts (cash/wallet/bank) are left to the transfer module.
    */
   listForJournalEntries: accountManage
     .input(z.object({ businessId: z.number().optional() }).optional())
     .query(async ({ ctx, input }) => {
-      const db = getDb();
-      const userId = ctx.user?.id;
-
-      // Build the ordered list of candidate business ids for this user.
-      const candidates: number[] = [];
-      if (input?.businessId) candidates.push(input.businessId);
-      if (ctx.user?.currentBusinessId) candidates.push(ctx.user.currentBusinessId);
-      if (userId) {
-        const ubRows = await db
-          .select({ businessId: userBusinesses.businessId })
-          .from(userBusinesses)
-          .where(eq(userBusinesses.userId, userId));
-        for (const r of ubRows) if (typeof r.businessId === "number") candidates.push(r.businessId);
-      }
-      const locIds = await getCurrentBusinessLocationIds(ctx);
-      if (locIds.length > 0) {
-        const locRows = await db
-          .select({ businessId: locations.businessId })
-          .from(locations)
-          .where(eq(locations.id, locIds[0]));
-        for (const r of locRows) if (typeof r.businessId === "number") candidates.push(r.businessId);
-      }
-
-      // Dedupe candidate ids preserving order
-      const seen = new Set<number>();
-      const orderedCandidates: number[] = [];
-      for (const id of candidates) {
-        if (typeof id === "number" && !seen.has(id)) {
-          seen.add(id);
-          orderedCandidates.push(id);
-        }
-      }
-      if (orderedCandidates.length === 0) return { accounts: [], businessId: null };
-
-      // First, try the explicit input / current business
-      let businessId = orderedCandidates[0];
-      let rows = await fetchCoaRows(db, businessId);
-
-      // If the primary business has no CoA, try each remaining candidate
-      // until we find one with entries — this keeps the picker useful for
-      // admins whose default business is new and empty.
-      if (rows.length === 0 && orderedCandidates.length > 1) {
-        for (let i = 1; i < orderedCandidates.length; i++) {
-          const altRows = await fetchCoaRows(db, orderedCandidates[i]);
-          if (altRows.length > 0) {
-            businessId = orderedCandidates[i];
-            rows = altRows;
-            break;
-          }
-        }
-      }
-
-      return { accounts: rows, businessId };
+      const businessId = await requireCurrentBusiness(ctx);
+      if (input?.businessId) await requireOwnBusiness(ctx, input.businessId);
+      return { accounts: await fetchCoaRows(getDb(), businessId), businessId };
     }),
 });
-

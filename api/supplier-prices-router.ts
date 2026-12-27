@@ -1,8 +1,25 @@
 import { z } from "zod";
-import { createRouter, authedQuery } from "./middleware";
+import { TRPCError } from "@trpc/server";
+import { createRouter, authedQuery, requireAuthorizedBusinessEntity, requireAuthorizedEntity, requireAuthorizedLocation } from "./middleware";
+import { requireCurrentBusiness } from "./lib/record-scope";
 import { getDb } from "./queries/connection";
-import { supplierPriceHistory, priceAlertRules, suppliers } from "@db/schema";
-import { eq, and, desc, sql } from "drizzle-orm";
+import { supplierPriceHistory, priceAlertRules, suppliers, bills } from "@db/schema";
+import { eq, and, desc, sql, inArray } from "drizzle-orm";
+
+type Ctx = Parameters<typeof requireCurrentBusiness>[0];
+
+/** Prices and rules carry no business of their own; they follow their supplier. */
+async function ownSupplierIds(ctx: Ctx): Promise<number[]> {
+  const businessId = await requireCurrentBusiness(ctx);
+  const rows = await getDb().select({ id: suppliers.id }).from(suppliers).where(eq(suppliers.businessId, businessId));
+  return rows.map((row) => row.id);
+}
+
+async function requireOwnRule(ctx: Ctx, id: number) {
+  const [rule] = await getDb().select({ id: priceAlertRules.id }).from(priceAlertRules)
+    .where(and(eq(priceAlertRules.id, id), inArray(priceAlertRules.supplierId, await ownSupplierIds(ctx)))).limit(1);
+  if (!rule) throw new TRPCError({ code: "NOT_FOUND", message: "Price rule not found" });
+}
 
 export const supplierPricesRouter = createRouter({
   // Get price history for an item
@@ -12,13 +29,14 @@ export const supplierPricesRouter = createRouter({
       supplierId: z.number().optional(),
       limit: z.number().default(50),
     }))
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
       const db = getDb();
+      if (input.supplierId) await requireAuthorizedBusinessEntity(ctx, suppliers, input.supplierId);
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const cond: any[] = [];
+      const cond: any[] = [inArray(supplierPriceHistory.supplierId, await ownSupplierIds(ctx))];
       if (input.itemName) cond.push(sql`LOWER(${supplierPriceHistory.itemName}) LIKE LOWER(${"%" + input.itemName + "%"})`);
       if (input.supplierId) cond.push(eq(supplierPriceHistory.supplierId, input.supplierId));
-      return db.select().from(supplierPriceHistory).where(cond.length > 0 ? and(...cond) : undefined).orderBy(desc(supplierPriceHistory.priceDate)).limit(input.limit);
+      return db.select().from(supplierPriceHistory).where(and(...cond)).orderBy(desc(supplierPriceHistory.priceDate)).limit(input.limit);
     }),
 
   // Price trend for a specific item
@@ -27,9 +45,13 @@ export const supplierPricesRouter = createRouter({
       itemName: z.string(),
       supplierId: z.number().optional(),
     }))
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
       const db = getDb();
-      const cond = [sql`LOWER(${supplierPriceHistory.itemName}) = LOWER(${input.itemName})`];
+      if (input.supplierId) await requireAuthorizedBusinessEntity(ctx, suppliers, input.supplierId);
+      const cond = [
+        sql`LOWER(${supplierPriceHistory.itemName}) = LOWER(${input.itemName})`,
+        inArray(supplierPriceHistory.supplierId, await ownSupplierIds(ctx)),
+      ];
       if (input.supplierId) cond.push(eq(supplierPriceHistory.supplierId, input.supplierId));
 
       const history = await db.select().from(supplierPriceHistory).where(and(...cond)).orderBy(desc(supplierPriceHistory.priceDate)).limit(20);
@@ -56,15 +78,17 @@ export const supplierPricesRouter = createRouter({
   // All items with price changes
   allItems: authedQuery
     .input(z.object({ supplierId: z.number().optional() }).optional())
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
       const db = getDb();
-      const cond = input?.supplierId ? [eq(supplierPriceHistory.supplierId, input.supplierId)] : [];
+      if (input?.supplierId) await requireAuthorizedBusinessEntity(ctx, suppliers, input.supplierId);
+      const cond = [inArray(supplierPriceHistory.supplierId, await ownSupplierIds(ctx))];
+      if (input?.supplierId) cond.push(eq(supplierPriceHistory.supplierId, input.supplierId));
 
       // Get distinct items
       const items = await db.selectDistinct({
         itemName: supplierPriceHistory.itemName,
         supplierId: supplierPriceHistory.supplierId,
-      }).from(supplierPriceHistory).where(cond.length > 0 ? and(...cond) : undefined).limit(200);
+      }).from(supplierPriceHistory).where(and(...cond)).limit(200);
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const results: any[] = [];
       for (const item of items) {
@@ -107,7 +131,10 @@ export const supplierPricesRouter = createRouter({
       locationId: z.number().optional(),
       priceDate: z.string(),
     }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
+      await requireAuthorizedBusinessEntity(ctx, suppliers, input.supplierId);
+      if (input.billId !== undefined) await requireAuthorizedEntity(ctx, bills, input.billId);
+      if (input.locationId !== undefined) await requireAuthorizedLocation(ctx, input.locationId);
       const db = getDb();
       const [result] = await db.insert(supplierPriceHistory).values({
         supplierId: input.supplierId,
@@ -124,9 +151,10 @@ export const supplierPricesRouter = createRouter({
 
   // Check price alerts (auto-detect significant price changes)
   checkAlerts: authedQuery
-    .query(async () => {
+    .query(async ({ ctx }) => {
       const db = getDb();
-      const rules = await db.select().from(priceAlertRules).where(eq(priceAlertRules.isActive, true));
+      const rules = await db.select().from(priceAlertRules)
+        .where(and(eq(priceAlertRules.isActive, true), inArray(priceAlertRules.supplierId, await ownSupplierIds(ctx))));
       const alerts: { itemName: string; supplierId: number; latestPrice: string; expectedPrice: string; variancePercent: string; message: string }[] = [];
 
       for (const rule of rules) {
@@ -157,19 +185,22 @@ export const supplierPricesRouter = createRouter({
     }),
 
   // Price alert rules CRUD
-  listRules: authedQuery.query(async () => {
+  listRules: authedQuery.query(async ({ ctx }) => {
     const db = getDb();
-    return db.select().from(priceAlertRules).where(eq(priceAlertRules.isActive, true));
+    return db.select().from(priceAlertRules)
+      .where(and(eq(priceAlertRules.isActive, true), inArray(priceAlertRules.supplierId, await ownSupplierIds(ctx))));
   }),
 
   createRule: authedQuery
     .input(z.object({
-      supplierId: z.number().optional(),
+      // A rule is owned through its supplier, so one is required.
+      supplierId: z.number({ message: "Choose a supplier for this rule" }),
       itemName: z.string(),
       expectedPrice: z.string(),
       variancePercent: z.string().default("10"),
     }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
+      await requireAuthorizedBusinessEntity(ctx, suppliers, input.supplierId);
       const db = getDb();
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const [result] = await db.insert(priceAlertRules).values(input as any).returning();
@@ -178,7 +209,8 @@ export const supplierPricesRouter = createRouter({
 
   updateRule: authedQuery
     .input(z.object({ id: z.number(), expectedPrice: z.string().optional(), variancePercent: z.string().optional(), isActive: z.boolean().optional() }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
+      await requireOwnRule(ctx, input.id);
       const db = getDb();
       const { id, ...data } = input;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -188,7 +220,8 @@ export const supplierPricesRouter = createRouter({
 
   deleteRule: authedQuery
     .input(z.object({ id: z.number() }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
+      await requireOwnRule(ctx, input.id);
       const db = getDb();
       await db.delete(priceAlertRules).where(eq(priceAlertRules.id, input.id));
       return { success: true };

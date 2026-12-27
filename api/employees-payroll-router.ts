@@ -9,6 +9,9 @@ import { postPayments, reversePayment, recoverAdvances, rebuildBillItems } from 
 import { users, userBusinesses } from "@db/schema";
 import { hashPassword } from "./lib/password";
 import { logAudit } from "./lib/audit";
+import { TRPCError } from "@trpc/server";
+import { assertCanAssignRole, assertUserInAccount, isPlatformAdmin, requireCurrentBusinessId } from "./lib/tenant-scope";
+import { env } from "./lib/env";
 
 export async function buildEmployeeUsername(
   fullName: string,
@@ -94,14 +97,21 @@ export const employeesRouter = createRouter({
       const db = getDb();
       await requireAuthorizedLocation(ctx, input.locationId);
 
-      const accountId = ctx.user?.currentBusiness?.accountId || ctx.user?.accountId;
-      const currentBusinessId = ctx.user?.currentBusiness?.id ?? ctx.user?.currentBusinessId ?? null;
-      if (!accountId) throw new Error("Account context required to create employee user");
+      const currentBusinessId = await requireCurrentBusinessId(ctx.user!);
+
+      // A login is created only inside the caller's own account. Someone working
+      // in a client's business records the employee without one.
+      const accountId = ctx.user!.accountId;
+      if (!accountId || ctx.user!.currentBusiness?.accountId !== accountId) {
+        const [employee] = await db.insert(employees)
+          .values({ ...input, employmentDate: new Date(input.employmentDate) } as unknown as typeof employees.$inferInsert)
+          .returning();
+        return { id: employee.id, success: true, username: null, initialPassword: null };
+      }
 
       // Generate username using first-name + business-abbr strategy
-      const businessRow = currentBusinessId
-        ? await db.select({ name: businesses.name }).from(businesses).where(eq(businesses.id, currentBusinessId)).limit(1)
-        : [];
+      const businessRow = await db.select({ name: businesses.name }).from(businesses)
+        .where(eq(businesses.id, currentBusinessId)).limit(1);
       const businessName = businessRow[0]?.name ?? "";
       const isTaken = async (candidate: string): Promise<boolean> => {
         const existing = await db.query.users.findFirst({
@@ -133,15 +143,13 @@ export const employeesRouter = createRouter({
         } as any).returning();
 
         // Link user to business
-        if (currentBusinessId) {
-          await tx.insert(userBusinesses).values({
-            userId: createdUser.id,
-            businessId: currentBusinessId,
-            role: "employee",
-            isActive: true,
+        await tx.insert(userBusinesses).values({
+          userId: createdUser.id,
+          businessId: currentBusinessId,
+          role: "employee",
+          isActive: true,
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          } as any);
-        }
+        } as any);
 
         // Create the employee record
         const [createdEmp] = await tx.insert(employees).values({
@@ -169,8 +177,9 @@ export const employeesRouter = createRouter({
     }))
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
-      await requireAuthorizedEntity(ctx, employees, input.id);
-      
+      const current = await requireAuthorizedEntity(ctx, employees, input.id) as typeof employees.$inferSelect;
+      // Linking someone new is limited to the caller's own account.
+      if (input.userId && input.userId !== current.userId) await assertUserInAccount(ctx.user!, input.userId);
       const { id, ...rawUpdates } = input;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const updates: any = { ...rawUpdates };
@@ -193,20 +202,42 @@ export const employeesRouter = createRouter({
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
       const emp = await requireAuthorizedEntity(ctx, employees, input.id);
-      const _currentUserId = ctx.user?.id;
+      const businessId = await requireCurrentBusinessId(ctx.user!);
+      const businessAccountId = ctx.user!.currentBusiness?.accountId;
 
+      // Managing payroll for a client does not grant control of the client's logins.
+      let linked: { id: number; accountId: string | null; role: string } | undefined;
+      if (emp.userId && businessAccountId && businessAccountId === ctx.user!.accountId) {
+        [linked] = await db.select({ id: users.id, accountId: users.accountId, role: users.role })
+          .from(users).where(and(eq(users.id, emp.userId), eq(users.accountId, businessAccountId))).limit(1);
+      }
+      if (linked) {
+        if (linked.id === ctx.user!.id) {
+          throw new TRPCError({ code: "FORBIDDEN", message: "You cannot delete your own login" });
+        }
+        if (env.superAdminAccount && linked.accountId === env.superAdminAccount && !isPlatformAdmin(ctx.user)) {
+          throw new TRPCError({ code: "FORBIDDEN", message: "The platform account is protected" });
+        }
+        assertCanAssignRole(ctx.user!, linked.role, "employee");
+      }
+
+      let deletedUserId: number | null = null;
       await db.transaction(async (tx) => {
         // Soft-delete the employee record
         await tx.update(employees).set({ deletedAt: new Date(), isActive: false }).where(eq(employees.id, input.id));
+        if (!linked) return;
 
-        // If the employee has a linked user, soft-delete that user too
-        if (emp.userId) {
-          await tx.update(users).set({ deletedAt: new Date(), isActive: false }).where(eq(users.id, emp.userId));
-          await tx.update(userBusinesses).set({ isActive: false }).where(eq(userBusinesses.userId, emp.userId));
-        }
+        // End this business's membership; the login goes only if it was the last one.
+        await tx.update(userBusinesses).set({ isActive: false })
+          .where(and(eq(userBusinesses.userId, linked.id), eq(userBusinesses.businessId, businessId)));
+        const [other] = await tx.select({ id: userBusinesses.id }).from(userBusinesses)
+          .where(and(eq(userBusinesses.userId, linked.id), eq(userBusinesses.isActive, true))).limit(1);
+        if (other) return;
+        await tx.update(users).set({ deletedAt: new Date(), isActive: false }).where(eq(users.id, linked.id));
+        deletedUserId = linked.id;
       });
 
-      return { success: true, deletedUserId: emp.userId ?? null };
+      return { success: true, deletedUserId };
     }),
 });
 
@@ -475,6 +506,11 @@ export const payrollRouter = createRouter({
     .mutation(async ({ input, ctx }) => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const userId = (ctx as any).user?.id ?? 1;
+      const [payment] = await getDb().select({ periodId: payrollPayments.periodId }).from(payrollPayments)
+        .where(eq(payrollPayments.id, input.paymentId)).limit(1);
+      if (!payment) throw new Error("Payment not found");
+      // A payment belongs to whoever owns the branch of its payroll period.
+      await requireAuthorizedEntity(ctx, payrollPeriods, payment.periodId);
       const result = await reversePayment({ paymentId: input.paymentId, reason: input.reason, userId });
 
       await logAudit({
@@ -623,6 +659,7 @@ export const payrollRouter = createRouter({
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
       await requireAuthorizedEntity(ctx, employees, input.employeeId);
+      if (input.payrollPeriodId !== undefined) await requireAuthorizedEntity(ctx, payrollPeriods, input.payrollPeriodId);
       const [result] = await db.insert(payrollAdvances).values({
         employeeId: input.employeeId,
         amount: input.amount,

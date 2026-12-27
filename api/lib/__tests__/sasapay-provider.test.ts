@@ -1,5 +1,6 @@
 // ABOUTME: Unit tests for Sasapay provider — HMAC verification, status mapping, and API request structure.
 // ABOUTME: Tests webhook signature verification, status enum mapping, and feature flags.
+import { createHmac } from "node:crypto";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { SasapayProvider } from "../mobile-wallet/providers/sasapay-provider";
 
@@ -99,5 +100,19 @@ describe("SasapayProvider", () => {
     expect(provider.mapStatus?.("completed")).toBe("completed");
     expect(provider.mapStatus?.("pending")).toBe("pending");
     expect(provider.mapStatus?.("failed")).toBe("failed");
+  });
+
+  it("rejects every webhook when no secret is configured", async () => {
+    const provider = new SasapayProvider({ apiKey: "", apiSecret: "" });
+    const rawBody = JSON.stringify({ event: "payment.completed", transaction_reference: "T1", amount: 10 });
+    const signature = createHmac("sha256", "").update(rawBody).digest("hex");
+
+    const result = await provider.processWebhook({
+      provider: "sasapay",
+      rawBody,
+      headers: { "x-sasapay-signature": signature },
+    });
+
+    expect(result.processed).toBe(false);
   });
 });

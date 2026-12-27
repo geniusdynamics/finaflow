@@ -1,8 +1,26 @@
 import { z } from "zod";
-import { createRouter, accountManage } from "./middleware";
+import { TRPCError } from "@trpc/server";
+import { createRouter, accountManage, requireAuthorizedLocation } from "./middleware";
+import { requireOwnAccount, requireOwnBusiness } from "./lib/record-scope";
 import { getDb } from "./queries/connection";
 import { items, fixedAssetDepreciation } from "@db/schema";
 import { eq, and, isNull, sql, desc } from "drizzle-orm";
+
+type Ctx = Parameters<typeof requireOwnBusiness>[0];
+
+/** The item, only when it belongs to the caller's current business. */
+async function requireOwnItem(ctx: Ctx, id: number, businessId: number) {
+  await requireOwnBusiness(ctx, businessId);
+  const item = await getDb().query.items.findFirst({
+    where: and(eq(items.id, id), eq(items.businessId, businessId), isNull(items.deletedAt)),
+  });
+  if (!item) throw new TRPCError({ code: "NOT_FOUND", message: "Item not found" });
+  return item;
+}
+
+async function requireOwnAccounts(ctx: Ctx, accountIds: (number | undefined)[]) {
+  for (const id of accountIds) if (id !== undefined) await requireOwnAccount(ctx, id);
+}
 
 export const itemsRouter = createRouter({
   list: accountManage
@@ -16,10 +34,7 @@ export const itemsRouter = createRouter({
     )
     .query(async ({ input, ctx }) => {
       const db = getDb();
-      const business = ctx.user.currentBusiness;
-      if (!business || business.id !== input.businessId) {
-        throw new Error("Unauthorized access to this business");
-      }
+      await requireOwnBusiness(ctx, input.businessId);
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const conditions: any[] = [eq(items.businessId, input.businessId)];
       if (input.itemType) {
@@ -60,19 +75,7 @@ export const itemsRouter = createRouter({
       })
     )
     .query(async ({ input, ctx }) => {
-      const db = getDb();
-      const business = ctx.user.currentBusiness;
-      if (!business || business.id !== input.businessId) {
-        throw new Error("Unauthorized access to this business");
-      }
-
-      const item = await db.query.items.findFirst({
-        where: and(eq(items.id, input.id), isNull(items.deletedAt)),
-      });
-
-      if (!item) throw new Error("Item not found");
-
-      return item;
+      return requireOwnItem(ctx, input.id, input.businessId);
     }),
 
   create: accountManage
@@ -107,6 +110,9 @@ export const itemsRouter = createRouter({
       if (!business || business.id !== input.businessId) {
         throw new Error("Unauthorized access to this business");
       }
+      await requireOwnBusiness(ctx, input.businessId);
+      if (input.locationId !== undefined) await requireAuthorizedLocation(ctx, input.locationId);
+      await requireOwnAccounts(ctx, [input.incomeAccountId, input.expenseAccountId, input.assetAccountId]);
 
       const [item] = await db
         .insert(items)
@@ -165,16 +171,8 @@ export const itemsRouter = createRouter({
     )
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
-      const business = ctx.user.currentBusiness;
-      if (!business || business.id !== input.businessId) {
-        throw new Error("Unauthorized access to this business");
-      }
-
-      const item = await db.query.items.findFirst({
-        where: and(eq(items.id, input.id), isNull(items.deletedAt)),
-      });
-
-      if (!item) throw new Error("Item not found");
+      await requireOwnItem(ctx, input.id, input.businessId);
+      await requireOwnAccounts(ctx, [input.incomeAccountId, input.expenseAccountId, input.assetAccountId]);
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const updates: any = {};
       if (input.name !== undefined) updates.name = input.name;
@@ -193,7 +191,7 @@ export const itemsRouter = createRouter({
       if (input.taxRate !== undefined) updates.taxRate = input.taxRate;
       if (input.notes !== undefined) updates.notes = input.notes;
 
-      await db.update(items).set(updates).where(eq(items.id, input.id));
+      await db.update(items).set(updates).where(and(eq(items.id, input.id), eq(items.businessId, input.businessId)));
 
       return { success: true };
     }),
@@ -207,15 +205,12 @@ export const itemsRouter = createRouter({
     )
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
-      const business = ctx.user.currentBusiness;
-      if (!business || business.id !== input.businessId) {
-        throw new Error("Unauthorized access to this business");
-      }
+      await requireOwnItem(ctx, input.id, input.businessId);
 
       await db
         .update(items)
         .set({ deletedAt: new Date() })
-        .where(eq(items.id, input.id));
+        .where(and(eq(items.id, input.id), eq(items.businessId, input.businessId)));
 
       return { success: true };
     }),
@@ -229,16 +224,7 @@ export const itemsRouter = createRouter({
     )
     .query(async ({ input, ctx }) => {
       const db = getDb();
-      const business = ctx.user.currentBusiness;
-      if (!business || business.id !== input.businessId) {
-        throw new Error("Unauthorized access to this business");
-      }
-
-      const item = await db.query.items.findFirst({
-        where: and(eq(items.id, input.id), isNull(items.deletedAt)),
-      });
-
-      if (!item) throw new Error("Item not found");
+      const item = await requireOwnItem(ctx, input.id, input.businessId);
       if (!item.isFixedAsset) throw new Error("Item is not a fixed asset");
 
       const depreciation = await db
@@ -265,16 +251,7 @@ export const itemsRouter = createRouter({
     )
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
-      const business = ctx.user.currentBusiness;
-      if (!business || business.id !== input.businessId) {
-        throw new Error("Unauthorized access to this business");
-      }
-
-      const item = await db.query.items.findFirst({
-        where: and(eq(items.id, input.id), isNull(items.deletedAt)),
-      });
-
-      if (!item) throw new Error("Item not found");
+      const item = await requireOwnItem(ctx, input.id, input.businessId);
       if (!item.isFixedAsset) throw new Error("Item is not a fixed asset");
       if (item.disposalDate) throw new Error("Asset already disposed");
 
@@ -285,7 +262,7 @@ export const itemsRouter = createRouter({
           disposalValue: input.disposalValue,
           notes: input.notes ? `${item.notes || ""}\n${input.notes}` : item.notes,
         })
-        .where(eq(items.id, input.id));
+        .where(and(eq(items.id, input.id), eq(items.businessId, input.businessId)));
 
       return { success: true };
     }),

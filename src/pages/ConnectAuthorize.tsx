@@ -143,6 +143,9 @@ export default function ConnectAuthorize() {
                 <p className="text-sm">
                   Business: <strong>{user?.currentBusiness?.name ?? user?.currentBusinessId}</strong>
                 </p>
+                <p className="text-sm">
+                  Partner address: <strong>{initiatorApi}</strong>
+                </p>
                 <p className="text-sm text-[#8D8A87]">
                   Scopes: read, write, sales, journals, CoA, suppliers, webhooks
                 </p>
@@ -155,6 +158,7 @@ export default function ConnectAuthorize() {
                         initiatorApiUrl: initiatorApi,
                         sessionPublicId: session,
                         state,
+                        initiatorSystem,
                       })
                     }
                   >

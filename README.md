@@ -112,11 +112,17 @@ This applies all migration files from `db/migrations/` in sequence. Creates **61
 
 ### 5. Seed demo data
 
+Use a dedicated local database. Both commands refuse to run when `NODE_ENV`
+is `production`. Set `DEMO_USER_PASSWORD` (8–100 characters) in your local
+`.env` or shell. Rerunning the first command resets all five demo passwords.
+The second replaces sample transactions in the demo branches.
+
 ```bash
-node db/seed-demo.cjs
+npm run seed:demo       # DEMO account and users
+node db/seed-demo.cjs   # sample data for it
 ```
 
-Creates a complete demo environment with realistic data:
+Together they create a complete demo environment with realistic data:
 
 | Data | Details |
 |------|---------|
@@ -132,7 +138,7 @@ Creates a complete demo environment with realistic data:
 | Ledger | 107 entries tracking all money movement |
 | M-PESA | 15 transaction records |
 
-Log in after seeding with the credentials shown in the script output.
+Log in with account ID `DEMO`, user `owner` and the password you set.
 
 ### 6. Start the dev server
 
@@ -159,7 +165,7 @@ The app will be available at:
 | `https://finaflow.localhost` | Portless (HTTPS) |
 | `http://localhost:3200` | Direct Vite |
 
-Log in with the demo credentials from the seeder output and explore the Dashboard, Sales, Expenses, Payroll, Reports, and other modules.
+Log in with the demo account and explore the Dashboard, Sales, Expenses, Payroll, Reports, and other modules.
 
 ## Available Scripts
 
@@ -181,11 +187,12 @@ Log in with the demo credentials from the seeder output and explore the Dashboar
 
 ## Seeding Options
 
-There are three seed scripts for different purposes:
+There are four seed scripts for different purposes:
 
 | Script | Command | What it creates |
 |--------|---------|----------------|
-| **Full demo** | `node db/seed-demo.cjs` | Complete demo business with all data (recommended for testing) |
+| **Demo account** | `npm run seed:demo` | DEMO account, business and users (needs `DEMO_USER_PASSWORD`) |
+| **Demo data** | `node db/seed-demo.cjs` | Sample transactions for the DEMO business; run after `seed:demo` |
 | **Minimal seed** | `npx tsx db/seed.ts` | Basic locations, accounts, categories, suppliers |
 | **Accounting COA** | `npx tsx db/seed-accounting.ts` | Full chart of accounts with GL classification |
 

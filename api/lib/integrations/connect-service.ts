@@ -2,7 +2,7 @@ import { assertBusinessOperational } from "../account-access";
 // ABOUTME: First-party Fina Connect protocol for mutual app pairing (FinaFlow <-> FinaBill).
 // ABOUTME: Creates short-lived sessions, exchanges API keys, and upserts sibling connections.
 import crypto from "crypto";
-import { and, eq, isNull, inArray, sql } from "drizzle-orm";
+import { and, eq, gt, isNull, inArray, sql } from "drizzle-orm";
 import { getDb } from "../../queries/connection";
 import {
   apiKeys,
@@ -20,6 +20,18 @@ import { DEFAULT_CONNECT_SCOPES } from "../api-scopes";
 
 const SESSION_TTL_MS = 10 * 60 * 1000;
 const SYSTEM = "finaflow" as const;
+
+// An approval this app gave as partner, waiting for the initiator to complete it.
+const AWAITING_COMPLETION = "awaiting_complete";
+type ConnectionDb = Pick<ReturnType<typeof getDb>, "select" | "insert" | "update">;
+
+function originOf(url: string): string {
+  const parsed = new URL(url);
+  if (!["https:", "http:"].includes(parsed.protocol) || parsed.href !== `${parsed.origin}/`) {
+    throw new Error("Expected an API origin");
+  }
+  return parsed.origin;
+}
 
 function randomToken(bytes = 32): string {
   return crypto.randomBytes(bytes).toString("base64url");
@@ -52,9 +64,9 @@ const SIBLING_WEBHOOK_EVENTS = [
 export async function ensureSiblingWebhookSubscription(
   businessId: number,
   partnerApiUrl: string,
-  webhookSecret: string
+  webhookSecret: string,
+  db: ConnectionDb = getDb(),
 ): Promise<void> {
-  const db = getDb();
   const url = `${partnerApiUrl.replace(/\/$/, "")}/api/webhooks/finaflow`;
   const [existing] = await db
     .select({ id: webhooks.id })
@@ -124,8 +136,7 @@ export async function upsertSiblingConnection(input: {
   scopes?: string[];
   targetBusinessId?: number | null;
   targetBusinessName?: string | null;
-}): Promise<{ id: number }> {
-  const db = getDb();
+}, db: ConnectionDb = getDb()): Promise<{ id: number }> {
   const now = new Date();
   const [existing] = await db
     .select()
@@ -303,19 +314,20 @@ export async function getConnectSessionPublic(sessionPublicId: string) {
   if (!session) return null;
   if (!session.initiatorBusinessId) throw new Error("Connect business is missing");
   await assertBusinessOperational(session.initiatorBusinessId);
-  if (session.expiresAt.getTime() < Date.now() && session.status === "pending") {
+  let status = session.status;
+  if (session.expiresAt.getTime() < Date.now() && status === "pending") {
     await db
       .update(integrationConnectSessions)
       .set({ status: "expired", updatedAt: new Date() })
       .where(eq(integrationConnectSessions.id, session.id));
-    return { ...session, status: "expired" as const };
+    status = "expired";
   }
 
   return {
     sessionPublicId: session.sessionPublicId,
     initiatorSystem: session.initiatorSystem,
     partnerSystem: session.partnerSystem,
-    status: session.status,
+    status,
     scopes: session.scopes,
     expiresAt: session.expiresAt,
     initiatorApiUrl: session.initiatorApiUrl,
@@ -621,42 +633,47 @@ export async function exchangeConnectSession(input: {
 }
 
 export async function completeReverseConnection(input: {
+  sessionPublicId: string;
   businessId: number;
   targetSystem: string;
   targetUrl: string;
   apiKey: string;
   webhookSecret: string;
-  scopes?: string[];
   targetBusinessId?: number | null;
   targetBusinessName?: string | null;
 }) {
-
-  await assertBusinessOperational(input.businessId);
-  const connection = await upsertSiblingConnection({
-    businessId: input.businessId,
-    targetSystem: input.targetSystem,
-    targetUrl: input.targetUrl,
-    apiKey: input.apiKey,
-    webhookSecret: input.webhookSecret,
-    scopes: input.scopes,
-    targetBusinessId: input.targetBusinessId,
-    targetBusinessName: input.targetBusinessName,
-  });
-
-  // Partner-initiated pairing: register the outgoing event subscription too
-  // (both FinaBill and Glomish expose a signed /api/webhooks/finaflow receiver).
-  if (input.targetSystem === "finabill" || input.targetSystem === "glomish") {
-    try {
-      await ensureSiblingWebhookSubscription(
-        input.businessId,
-        input.targetUrl,
-        input.webhookSecret
-      );
-    } catch (err) {
-      console.error("[connect] webhook subscription setup failed:", err);
-    }
+  if (!input.sessionPublicId || !input.webhookSecret || !input.apiKey.trim()) {
+    throw new Error("Missing pairing credentials");
   }
-  return { success: true, connectionId: connection.id };
+  const targetUrl = originOf(input.targetUrl);
+  return getDb().transaction(async (tx) => {
+    // Claim once, and keep the approval usable if a local write fails.
+    const s = integrationConnectSessions;
+    const [approval] = await tx.update(s)
+      .set({ status: "exchanged", updatedAt: new Date() })
+      .where(and(
+        eq(s.status, AWAITING_COMPLETION),
+        eq(s.partnerBusinessId, input.businessId),
+        eq(s.state, hashCode(input.sessionPublicId)),
+        eq(s.codeHash, hashCode(input.webhookSecret)),
+        eq(s.initiatorSystem, input.targetSystem),
+        eq(s.initiatorApiUrl, targetUrl),
+        gt(s.expiresAt, new Date()),
+      ))
+      .returning({ scopes: s.scopes });
+    if (!approval) throw new Error("No pending approval for this business");
+
+    await assertBusinessOperational(input.businessId, tx);
+    const connection = await upsertSiblingConnection({
+      ...input,
+      targetUrl,
+      scopes: approval.scopes as string[],
+    }, tx);
+    if (input.targetSystem === "finabill" || input.targetSystem === "glomish") {
+      await ensureSiblingWebhookSubscription(input.businessId, targetUrl, input.webhookSecret, tx);
+    }
+    return { success: true, connectionId: connection.id };
+  });
 }
 
 export async function approveAsPartner(input: {
@@ -674,6 +691,15 @@ export async function approveAsPartner(input: {
   await assertBusinessOperational(input.businessId);
   const scopes = input.scopes?.length ? input.scopes : [...DEFAULT_CONNECT_SCOPES];
   const initiatorLabel = input.initiatorSystem ?? "finabill";
+  // A new API key goes only to a configured partner, never to an address from the link.
+  if (initiatorLabel !== "finabill" && initiatorLabel !== "glomish") {
+    throw new Error("Unsupported pairing partner");
+  }
+  const initiatorApiUrl = originOf(input.initiatorApiUrl);
+  const configuredApiUrl = partnerUrlsFor(initiatorLabel).apiUrl;
+  if (!configuredApiUrl || initiatorApiUrl !== originOf(configuredApiUrl)) {
+    throw new Error("Initiator does not match the configured partner");
+  }
   const inbound = await createInboundApiKey(
     input.businessId,
     `${initiatorLabel === "finabill" ? "FinaBill" : initiatorLabel} connect ${new Date().toISOString().slice(0, 10)}`,
@@ -691,10 +717,28 @@ export async function approveAsPartner(input: {
     .limit(1);
   const partnerBusinessName = localBusiness?.name ?? null;
 
+  // Recorded before the call: an auto-completing initiator calls back during it.
+  await db.insert(integrationConnectSessions).values({
+    sessionPublicId: randomToken(18),
+    initiatorSystem: initiatorLabel,
+    partnerSystem: SYSTEM,
+    partnerBusinessId: input.businessId,
+    codeHash: hashCode(webhookSecret),
+    codePrefix: "",
+    state: hashCode(input.sessionPublicId),
+    scopes,
+    status: AWAITING_COMPLETION,
+    initiatorApiUrl,
+    approvedByUserId: input.userId,
+    // Completion follows approval while the initiator's session is still alive.
+    expiresAt: new Date(Date.now() + SESSION_TTL_MS),
+  });
+
   const res = await fetch(
-    `${input.initiatorApiUrl.replace(/\/$/, "")}/api/connect/partner-approve`,
+    `${initiatorApiUrl}/api/connect/partner-approve`,
     {
       method: "POST",
+      redirect: "error",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         sessionPublicId: input.sessionPublicId,

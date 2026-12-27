@@ -45,8 +45,10 @@ export async function assertPrincipalCanAuthenticate(userId: number) {
   return assertUserCanAuthenticate(user);
 }
 
-export async function assertBusinessOperational(businessId: number) {
-  const db = getDb();
+export async function assertBusinessOperational(
+  businessId: number,
+  db: Pick<ReturnType<typeof getDb>, "select"> = getDb(),
+) {
   const [business] = await db.select({ accountId: businesses.accountId }).from(businesses)
     .where(and(eq(businesses.id, businessId), isNull(businesses.deletedAt))).limit(1);
   if (!business) throw new TRPCError({ code: "NOT_FOUND", message: "Business not found" });
