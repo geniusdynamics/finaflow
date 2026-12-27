@@ -180,11 +180,16 @@ Held, inactive, paused or suspended accounts remain visible as `suspended`.
 Otherwise expired accounts show `expired`, trial and active accounts show
 `active`, and other states show `unknown`.
 
-Review each exclusion’s `kind`, `id` and `reason`. Invalid account IDs,
-invalid owner contacts and accounts without exactly one active owner are
-skipped. Businesses with invalid names or unresolved account links are also
-skipped. Missing installation identity or malformed catalogue data can fail
-the read with `409`.
+Review each exclusion’s `kind`, `id` and `reason`. Accounts need a valid ID
+and exactly one active, undeleted owner with valid contact details linked by
+`users.accountId`. Switching businesses changes `users.accountRefId`, so a
+numeric reference alone cannot establish ownership. An account with only
+such legacy owners is excluded until its stable owner link is restored.
+
+Businesses must link by `businesses.accountId`. Any numeric reference must
+resolve to that same account. Businesses with invalid
+names or unresolved links are skipped. Missing installation identity or
+malformed catalogue data can fail the read with `409`.
 
 Each priced offer has `id` and `code` in the form
 `<plan>:<interval>:<intervalCount>:<currency>`, a `name`, `interval`,

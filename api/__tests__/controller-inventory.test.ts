@@ -149,7 +149,56 @@ it("binds all pages to the same persisted installation and complete revision", a
     .where(eq(businesses.accountId, ids[1]));
   expect((await (await read()).json()).data.revision).not.toBe(data.revision);
 });
-it("resolves numeric links alone and excludes contradictory shops and owners", async () => {
+it("keeps owners and the revision stable across a business switch", async () => {
+  const before = (await (await read("limit=2")).json()).data;
+  const [target] = await db
+    .select()
+    .from(businesses)
+    .where(eq(businesses.accountId, ids[1]));
+  const [original] = await db
+    .select()
+    .from(users)
+    .where(eq(users.accountId, ids[0]));
+  try {
+    await db
+      .update(users)
+      .set({ currentBusinessId: target.id, accountRefId: target.accountRefId })
+      .where(eq(users.id, original.id));
+    const { data } = await (await read("limit=2")).json();
+    expect(data.accounts).toMatchObject([
+      { id: ids[0], owner: { email: "inventory-a@example.test" } },
+      { id: ids[1], owner: { email: "inventory-b@example.test" } },
+    ]);
+    expect(data.revision).toBe(before.revision);
+  } finally {
+    await db
+      .update(users)
+      .set({
+        currentBusinessId: original.currentBusinessId,
+        accountRefId: original.accountRefId,
+      })
+      .where(eq(users.id, original.id));
+  }
+});
+it("excludes an account whose only owner has a legacy numeric link", async () => {
+  const [legacy] = await db
+    .select()
+    .from(users)
+    .where(eq(users.accountId, ids[1]));
+  try {
+    await db
+      .update(users)
+      .set({ accountId: null })
+      .where(eq(users.id, legacy.id));
+    await expectExcluded();
+  } finally {
+    await db
+      .update(users)
+      .set({ accountId: legacy.accountId })
+      .where(eq(users.id, legacy.id));
+  }
+});
+it("accepts a stable business ID alone and excludes conflicting links", async () => {
   const [a, b] = await db
     .select()
     .from(customerAccounts)
@@ -160,9 +209,9 @@ it("resolves numeric links alone and excludes contradictory shops and owners", a
       .set({ plan: "starter", billingHoldAt: new Date() })
       .where(eq(customerAccounts.id, b.id));
     await db
-      .update(users)
-      .set({ accountId: null })
-      .where(eq(users.accountRefId, b.id));
+      .update(businesses)
+      .set({ accountRefId: null })
+      .where(eq(businesses.accountId, a.accountId));
     await db
       .update(businesses)
       .set({ accountId: a.accountId })
@@ -183,16 +232,11 @@ it("resolves numeric links alone and excludes contradictory shops and owners", a
         reason: "Unresolved account link",
       })
     );
-    await db
-      .update(users)
-      .set({ accountId: a.accountId })
-      .where(eq(users.accountRefId, b.id));
-    await expectExcluded();
   } finally {
     await db
-      .update(users)
-      .set({ accountId: b.accountId })
-      .where(eq(users.accountRefId, b.id));
+      .update(businesses)
+      .set({ accountRefId: a.id })
+      .where(eq(businesses.slug, a.accountId));
     await db
       .update(businesses)
       .set({ accountId: b.accountId })

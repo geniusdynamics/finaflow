@@ -128,7 +128,6 @@ export async function controllerInventory({
           name: users.name,
           email: users.email,
           accountId: users.accountId,
-          ref: users.accountRefId,
         })
         .from(users)
         .where(
@@ -139,25 +138,14 @@ export async function controllerInventory({
           )
         )
         .orderBy(users.id);
-      const refs = new Map(
-        Array.from(indexed.values(), account => [account.ref, account])
-      );
       const catalogue = inventoryOffers(PLAN_MATRIX);
       const exclude = (kind: string, id: string, reason: string) =>
         catalogue.exclusions.push({ kind, id, reason });
-      function accountFor(row: {
-        accountId: string | null;
-        ref: number | null;
-      }) {
-        const account =
-          row.accountId === null ? undefined : indexed.get(row.accountId);
-        if (row.ref === null) return account;
-        const numeric = refs.get(row.ref);
-        if (row.accountId === null || numeric === account) return numeric;
-        return undefined;
-      }
       for (const row of contacts) {
-        const account = accountFor(row);
+        // Switching businesses rewrites users.accountRefId, even for legacy
+        // owners. Only the stable accountId establishes ownership.
+        if (row.accountId === null) continue;
+        const account = indexed.get(row.accountId);
         if (!account) continue;
         const parsed = owner.safeParse({
           id: String(row.id),
@@ -178,7 +166,9 @@ export async function controllerInventory({
         .where(isNull(businesses.deletedAt))
         .orderBy(businesses.id);
       for (const row of shops) {
-        const account = accountFor(row);
+        const linked = indexed.get(row.accountId);
+        const account =
+          row.ref === null || row.ref === linked?.ref ? linked : undefined;
         if (!account || !name.safeParse(row.name).success) {
           exclude(
             "business",
