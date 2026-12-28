@@ -127,13 +127,7 @@ async function getCustomerAccountForBusiness(
   db: ReturnType<typeof import("../queries/connection").getDb>,
   business: BusinessRow,
 ) {
-  if (business.accountRefId) {
-    const [account] = await db.select().from(customerAccounts)
-      .where(and(eq(customerAccounts.id, business.accountRefId), isNull(customerAccounts.deletedAt)))
-      .limit(1);
-    if (account) return account;
-  }
-
+  // The account ID says whose business this is; accountRefId is only a copy that follows it.
   const [account] = await db.select().from(customerAccounts)
     .where(and(eq(customerAccounts.accountId, business.accountId), isNull(customerAccounts.deletedAt)))
     .limit(1);
@@ -336,7 +330,7 @@ export async function syncTrialState(db: ReturnType<typeof import("../queries/co
     return effectiveBusiness;
   }
 
-  const paid = await hasPaymentMethodOnFile(db, account?.id ?? business.accountRefId ?? null, businessId);
+  const paid = await hasPaymentMethodOnFile(db, account?.id ?? null, businessId);
   if (paid) {
     const currentPlan = effectiveBusiness.plan ?? "free";
     const currentPlanConfig = getPlanConfig(currentPlan);
@@ -479,7 +473,7 @@ export async function processTrialLifecycle(db: ReturnType<typeof import("../que
     if (target.effectiveBusiness.subscriptionStatus !== "trial" || !target.effectiveBusiness.subscriptionExpiry) continue;
     if (target.effectiveBusiness.subscriptionExpiry > today) continue;
 
-    const paid = await hasPaymentMethodOnFile(db, target.account?.id ?? target.business.accountRefId ?? null, target.business.id);
+    const paid = await hasPaymentMethodOnFile(db, target.account?.id ?? null, target.business.id);
     if (paid) {
       const currentPlan = target.effectiveBusiness.plan ?? "free";
       const currentPlanConfig = getPlanConfig(currentPlan);

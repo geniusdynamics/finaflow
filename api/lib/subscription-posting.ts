@@ -13,7 +13,7 @@ import {
 } from "@db/schema";
 import { d } from "./decimal";
 import { payBill } from "./bill-payment";
-import { ensureSystemAccount } from "./accounting-accounts";
+import { categoryExpenseAccountId, ensureSystemAccount } from "./accounting-accounts";
 import type { DbClient } from "./account-subscriptions";
 
 export type SubscriptionPaymentMethod = "cash" | "wallet" | "bank_transfer" | "card";
@@ -134,7 +134,7 @@ async function postCategoryDebit(
         "Please update the category settings to select a default expense account.",
     );
   }
-  const expenseAccountId = category.defaultAccountId;
+  const expenseAccountId = await categoryExpenseAccountId(tx, subscription.businessId, { ...category, defaultAccountId: category.defaultAccountId });
   if (expenseAccountId === cashAccountId) return;
   await postLedgerEntry(tx, {
     accountId: expenseAccountId,
@@ -300,9 +300,9 @@ export async function materializeSubscriptionBill(
         .where(and(eq(expenseCategories.id, subscription.categoryId), isNull(expenseCategories.deletedAt)))
         .limit(1)
     : [];
-  const expenseAccountId =
-    category?.defaultAccountId ??
-    (await ensureSystemAccount({ businessId, accountType: "expense", accountSubType: "operating_expense", name: "Operating Expenses" })).id;
+  const expenseAccountId = category?.defaultAccountId
+    ? await categoryExpenseAccountId(tx, businessId, { ...category, defaultAccountId: category.defaultAccountId })
+    : (await ensureSystemAccount({ businessId, accountType: "expense", accountSubType: "operating_expense", name: "Operating Expenses" })).id;
   const apAccountId = (
     await ensureSystemAccount({ businessId, accountType: "liability", accountSubType: "accounts_payable", name: "Accounts Payable" })
   ).id;

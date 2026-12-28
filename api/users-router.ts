@@ -334,6 +334,10 @@ export const usersRouter = createRouter({
       const currentUserId = ctx.user?.id;
       if (!accountId) throw new Error("Account context required to create user");
       assertCanAssignRole(ctx.user!, null, input.role);
+      // A login belongs to the caller's account, so it joins only that account's businesses.
+      if (currentBusinessId && ctx.user?.currentBusiness?.accountId !== accountId) {
+        throw new TRPCError({ code: "FORBIDDEN", message: "Add people from one of your own account's businesses" });
+      }
       const existing = await db.select().from(users)
         .where(and(eq(users.username, input.username), eq(users.accountId, accountId)))
         .limit(1);

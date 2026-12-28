@@ -2,6 +2,7 @@
 // ABOUTME: integration points. Each helper dispatches to active webhook
 // ABOUTME: subscribers registered for the business and event.
 import { dispatchWebhook } from "./webhook-dispatcher";
+import { isPayrollBill } from "./bill-visibility";
 
 export async function triggerSaleRecorded(
   businessId: number,
@@ -20,6 +21,7 @@ export async function triggerExpenseCreated(
     billExternalId?: string | null;
   }
 ): Promise<void> {
+  if (payload.billId != null && await isPayrollBill(payload.billId)) return;
   await dispatchWebhook(businessId, "expense.created", payload);
 }
 
@@ -34,6 +36,7 @@ export async function triggerBillPaid(
     expenseId?: number | null;
   }
 ): Promise<void> {
+  if (await isPayrollBill(payload.billId)) return;
   await dispatchWebhook(businessId, "bill.paid", payload);
 }
 

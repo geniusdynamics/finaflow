@@ -7,7 +7,7 @@ import { d } from "./lib/decimal";
 import { logAudit } from "./lib/audit";
 import { notFutureDateString } from "./lib/future-date";
 import { toLocalDateKey } from "./lib/date-key";
-import { ensureSystemAccount } from "./lib/accounting-accounts";
+import { ensureSystemAccount, findAccountOfBusiness } from "./lib/accounting-accounts";
 import { validateOperationalAccountClassification } from "./lib/accounting-validation";
 import { triggerCoaUpdated } from "./lib/webhook-triggers";
 import { ownAccountsFilter, requireOwnAccount } from "./lib/record-scope";
@@ -31,18 +31,20 @@ async function syncOperationalToCoaBalance(
   const businessId = location.businessId;
   const balance = account.currentBalance || "0.00";
 
+  const typeToSystemKey: Record<string, string> = {
+    cash: "asset:cash",
+    wallet: "asset:cash",
+    bank_account: "asset:bank",
+  };
+
   // Use coaId directly if available (new accounts), else fall back to systemKey lookup
   let coaAccountId: number | null = null;
 
   if (account.coaId) {
-    coaAccountId = account.coaId;
+    const linked = await findAccountOfBusiness(tx, businessId, account.coaId);
+    if (!linked) return;
+    coaAccountId = linked.id;
   } else {
-    const typeToSystemKey: Record<string, string> = {
-      cash: "asset:cash",
-      wallet: "asset:cash",
-      bank_account: "asset:bank",
-    };
-
     const systemKey = typeToSystemKey[account.type];
     if (!systemKey) return;
 
@@ -217,7 +219,7 @@ export const accountsRouter = createRouter({
       );
 
       // ABOUTME: Auto-link to CoA entry. This runs for ALL accounts regardless of checkbox state.
-      const { coaId } = await ensureSystemAccount({
+      const { coaId, canCopyBalance } = await ensureSystemAccount({
         businessId,
         accountType: classification.accountType,
         accountSubType: classification.accountSubType,
@@ -245,7 +247,7 @@ export const accountsRouter = createRouter({
       }).returning();
       const result = rows[0];
 
-      if (parseFloat(ob) !== 0) {
+      if (canCopyBalance && parseFloat(ob) !== 0) {
         await db.update(accounts).set({ currentBalance: ob }).where(eq(accounts.id, coaId));
       }
 

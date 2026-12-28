@@ -2,7 +2,7 @@ import { z } from "zod";
 import { createRouter, payrollQuery, payrollProcess, getCurrentBusinessLocationIds, requireAuthorizedLocation, requireAuthorizedEntity } from "./middleware";
 import { getDb } from "./queries/connection";
 import { employees, payrollPeriods, payrollEntries, payrollPayments, payrollAdvances, accounts, bills, billItems, locations, businesses } from "@db/schema";
-import { eq, and, isNull, desc, sql } from "drizzle-orm";
+import { eq, and, or, isNull, desc, sql } from "drizzle-orm";
 import { d } from "./lib/decimal";
 import { computeEntryAmounts } from "./lib/payroll-calc";
 import { postPayments, reversePayment, recoverAdvances, rebuildBillItems } from "./lib/payroll-payments";
@@ -260,9 +260,8 @@ export const payrollRouter = createRouter({
         conditions.push(eq(payrollPeriods.locationId, input.locationId));
       } else {
         const locIds = await getCurrentBusinessLocationIds(ctx);
-        if (locIds.length > 0) {
-          conditions.push(sql`${payrollPeriods.locationId} IN (${sql.join(locIds.map(id => sql`${id}`), sql`, `)})`);
-        }
+        if (locIds.length === 0) return [];
+        conditions.push(sql`${payrollPeriods.locationId} IN (${sql.join(locIds.map(id => sql`${id}`), sql`, `)})`);
       }
       return db.select().from(payrollPeriods).where(and(...conditions)).orderBy(desc(payrollPeriods.startDate));
     }),
@@ -331,6 +330,7 @@ export const payrollRouter = createRouter({
       const processed: { entryId: number; employeeId: number; netPay: string }[] = [];
       let billId = period.generatedBillId;
       let totalNetPay = d(0);
+      const businessId = await resolveBusinessId(db, period.locationId);
 
       await db.transaction(async (tx) => {
         for (const entry of entries) {
@@ -346,7 +346,7 @@ export const payrollRouter = createRouter({
 
           const advances = await tx.select().from(payrollAdvances).where(
             and(eq(payrollAdvances.employeeId, emp.id), eq(payrollAdvances.status, "approved"),
-              sql`${payrollAdvances.payrollPeriodId} = ${input.periodId} OR ${payrollAdvances.payrollPeriodId} IS NULL`,
+              or(eq(payrollAdvances.payrollPeriodId, input.periodId), isNull(payrollAdvances.payrollPeriodId)),
               isNull(payrollAdvances.deletedAt))
           );
           const advanceDeduction = advances.reduce((sum, a) => sum.plus(d(a.balanceRemaining)), d(0));
@@ -375,6 +375,7 @@ export const payrollRouter = createRouter({
         if (!billId) {
           const [billResult] = await tx.insert(bills).values({
             locationId: period.locationId,
+            businessId,
             description: `Payroll: ${period.periodName}`,
             amount: total,
             amountPaid: "0.00",
@@ -615,7 +616,7 @@ export const payrollRouter = createRouter({
       await db.transaction(async (tx) => {
         const advances = await tx.select().from(payrollAdvances).where(
           and(eq(payrollAdvances.employeeId, emp.id), eq(payrollAdvances.status, "approved"),
-            sql`${payrollAdvances.payrollPeriodId} = ${input.periodId} OR ${payrollAdvances.payrollPeriodId} IS NULL`,
+            or(eq(payrollAdvances.payrollPeriodId, input.periodId), isNull(payrollAdvances.payrollPeriodId)),
             isNull(payrollAdvances.deletedAt))
         );
         const advanceDeduction = advances.reduce((sum, a) => sum.plus(d(a.balanceRemaining)), d(0));
@@ -689,7 +690,7 @@ export const payrollRouter = createRouter({
 
       const advances = await db.select().from(payrollAdvances).where(
         and(eq(payrollAdvances.employeeId, emp.id), eq(payrollAdvances.status, "approved"),
-          sql`${payrollAdvances.payrollPeriodId} = ${input.periodId} OR ${payrollAdvances.payrollPeriodId} IS NULL`,
+          or(eq(payrollAdvances.payrollPeriodId, input.periodId), isNull(payrollAdvances.payrollPeriodId)),
           isNull(payrollAdvances.deletedAt))
       );
       const advanceDeduction = advances.reduce((sum, a) => sum.plus(d(a.balanceRemaining)), d(0));

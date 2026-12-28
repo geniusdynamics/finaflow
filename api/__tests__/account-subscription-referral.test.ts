@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { appRouter } from "../router";
 import { getDb } from "../queries/connection";
-import { businesses, customerAccounts, leads, users } from "@db/schema";
+import { businesses, customerAccounts, leads, userBusinesses, users } from "@db/schema";
 import { eq } from "drizzle-orm";
 
 type SeededAccount = {
@@ -23,6 +23,7 @@ async function cleanupAccount(accountId: string) {
   for (const user of matchingUsers) {
     await db.delete(leads).where(eq(leads.creatorUserId, user.id));
     await db.delete(leads).where(eq(leads.matchedUserId, user.id));
+    await db.delete(userBusinesses).where(eq(userBusinesses.userId, user.id));
   }
   await db.delete(businesses).where(eq(businesses.accountId, accountId));
   await db.delete(users).where(eq(users.accountId, accountId));
@@ -74,6 +75,8 @@ async function seedAccount(options: {
     partnerId: userType === "partner" ? userId : null,
     isActive: true,
   }).returning({ id: businesses.id });
+  // As sign-up does: the owner belongs to their own business.
+  await db.insert(userBusinesses).values({ userId, businessId, role: "owner" });
 
   return {
     accountId: options.accountId,

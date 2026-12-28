@@ -318,7 +318,8 @@ export async function reversePayment(params: { paymentId: number; reason: string
     }).where(eq(payrollEntries.id, entry.id));
 
     if (period.generatedBillId) {
-      await tx.update(billPayments).set({ deletedAt: new Date() }).where(eq(billPayments.reference, refNo));
+      await tx.update(billPayments).set({ deletedAt: new Date() })
+        .where(and(eq(billPayments.billId, period.generatedBillId), eq(billPayments.reference, refNo)));
     }
 
     await tx.update(payrollPayments).set({

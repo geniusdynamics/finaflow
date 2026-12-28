@@ -270,6 +270,8 @@ export async function runSubscriptionSweep(db: DbClient, now: Date = new Date())
         const [creator] = await db
           .select({ id: users.id })
           .from(users)
+          .innerJoin(userBusinesses, and(
+            eq(userBusinesses.userId, users.id), eq(userBusinesses.businessId, businessId), eq(userBusinesses.isActive, true)))
           .where(and(eq(users.id, sub.createdBy), eq(users.isActive, true), isNull(users.deletedAt)))
           .limit(1);
         if (creator) audience.push({ id: creator.id, allLocationIds: [] });

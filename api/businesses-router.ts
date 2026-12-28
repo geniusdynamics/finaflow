@@ -1,10 +1,11 @@
 // ABOUTME: Serves business membership, subscription, document, and lifecycle mutations for the active account and business context.
 // ABOUTME: Keeps business creation, plan changes, and access switching aligned with shared subscription and audit rules.
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import { managesAccount, ownAccount, requireAccountManager } from "./lib/account-roles";
 import { z } from "zod";
 import { createRouter, publicQuery, authedQuery, businessManage, requireBusinessPermission, PERMISSIONS } from "./middleware";
 import { TRPCError } from "@trpc/server";
-import { isPlatformAdmin } from "./lib/tenant-scope";
+import { assertCanAssignRole, isPlatformAdmin } from "./lib/tenant-scope";
 import { getDb } from "./queries/connection";
 import { businesses, userBusinesses, users, locations, dailySales, expenses, bills, accounts, businessDocuments, businessLogos, customerAccounts, type InsertCustomerAccount } from "@db/schema";
 import { eq, and, isNull, sql } from "drizzle-orm";
@@ -80,22 +81,6 @@ export function mapDownloadPayload(row: {
   };
 }
 
-async function assertBusinessMembership(params: {
-  userId: number;
-  businessId: number;
-}): Promise<void> {
-  const db = getDb();
-  const access = await db.select({ id: userBusinesses.id }).from(userBusinesses).where(and(
-    eq(userBusinesses.userId, params.userId),
-    eq(userBusinesses.businessId, params.businessId),
-    eq(userBusinesses.isActive, true),
-  )).limit(1);
-
-  if (access.length === 0) {
-    throw new Error("You do not have access to this business");
-  }
-}
-
 export const businessesRouter = createRouter({
   list: authedQuery.query(async ({ ctx }) => {
     const db = getDb();
@@ -159,7 +144,7 @@ export const businessesRouter = createRouter({
     const businessesCount = await countBusinessesForAccount(db, biz.accountId);
     const paymentMethodOnFile = await hasPaymentMethodOnFile(
       db,
-      biz.accountRefId ?? ctx.user?.accountRefId ?? ctx.user?.currentBusiness?.accountRefId ?? null,
+      biz.accountRefId ?? null,
       businessId,
     );
     const subscriptionState = getSubscriptionState(biz.features);
@@ -214,8 +199,7 @@ export const businessesRouter = createRouter({
       const businessId = ctx.user?.currentBusiness?.id ?? ctx.user?.currentBusinessId;
       if (!businessId) throw new Error("No active business selected");
 
-      const [biz] = await db.select().from(businesses).where(eq(businesses.id, businessId)).limit(1);
-      if (!biz) throw new Error("Business not found");
+      const biz = await requireAccountManager(ctx.user!.id, businessId);
 
       const targetTier = getPlanConfig(input.plan);
       if (!targetTier) throw new Error("Invalid plan");
@@ -269,6 +253,7 @@ export const businessesRouter = createRouter({
       const businessId = ctx.user?.currentBusiness?.id ?? ctx.user?.currentBusinessId;
       if (!businessId) throw new Error("No active business selected");
 
+      await requireAccountManager(ctx.user!.id, businessId);
       const result = await extendBusinessTrial(db, businessId);
 
       await logAudit({
@@ -305,10 +290,16 @@ export const businessesRouter = createRouter({
     }))
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
-      const accountId = ctx.user?.accountId ?? ctx.user?.currentBusiness?.accountId;
-      const accountRefId = ctx.user?.accountRefId ?? ctx.user?.currentBusiness?.accountRefId ?? null;
+      // The new business belongs to the person's own account, whichever business they are in now.
+      const own = await ownAccount(ctx.user!.id);
+      // Older records without an account of their own keep using the current business's.
+      const accountId = own.accountId ?? ctx.user?.currentBusiness?.accountId;
+      const accountRefId = own.accountId ? own.accountRefId : ctx.user?.currentBusiness?.accountRefId ?? null;
       if (!accountId) {
         throw new Error("No active account selected");
+      }
+      if (own.accountId && !managesAccount(own.role)) {
+        throw new TRPCError({ code: "FORBIDDEN", message: "Only an owner or admin of your account can add a business to it." });
       }
 
       await assertCanCreateBusiness(db, accountId, accountRefId);
@@ -432,7 +423,14 @@ export const businessesRouter = createRouter({
           .limit(1);
         if (existing.length > 0) throw new Error("Account ID already taken");
       }
-      await db.update(businesses).set(updates as any).where(eq(businesses.id, id));
+      // The link follows the account ID: to that account, or to none while it has no account.
+      let link: { accountRefId: number | null } | undefined;
+      if (updates.accountId) {
+        const [account] = await db.select({ id: customerAccounts.id }).from(customerAccounts)
+          .where(and(eq(customerAccounts.accountId, updates.accountId), isNull(customerAccounts.deletedAt))).limit(1);
+        link = { accountRefId: account?.id ?? null };
+      }
+      await db.update(businesses).set({ ...updates, ...link } as any).where(eq(businesses.id, id));
       return { success: true };
     }),
 
@@ -511,7 +509,8 @@ export const businessesRouter = createRouter({
       if (!accountId) throw new Error("Account context required");
       const [biz] = await db.select().from(businesses).where(and(eq(businesses.id, input.businessId), eq(businesses.accountId, accountId))).limit(1);
       if (!biz) throw new Error("Business not found in this account");
-      const [targetUser] = await db.select({ id: users.id, accountId: users.accountId })
+      await requireBusinessPermission(ctx.user!, input.businessId, PERMISSIONS.BUSINESS_MANAGE);
+      const [targetUser] = await db.select({ id: users.id, accountId: users.accountId, role: users.role })
         .from(users).where(and(eq(users.id, input.userId), isNull(users.deletedAt))).limit(1);
       if (!targetUser || targetUser.accountId !== accountId) {
         await logCrossAccountAccess({
@@ -529,9 +528,10 @@ export const businessesRouter = createRouter({
       if (!limitCheck.allowed) {
         throw new Error(`User limit reached (${limitCheck.maxUsers}) for this account. Upgrade plan to add more users.`);
       }
-      const existingMember = await db.select({ id: userBusinesses.id }).from(userBusinesses)
+      const existingMember = await db.select({ id: userBusinesses.id, role: userBusinesses.role }).from(userBusinesses)
         .where(and(eq(userBusinesses.userId, input.userId), eq(userBusinesses.businessId, input.businessId)))
         .limit(1);
+      assertCanAssignRole(ctx.user!, existingMember[0]?.role ?? targetUser.role, input.role);
       if (existingMember[0]) {
         await db.update(userBusinesses)
           .set({ role: input.role, isActive: true })
@@ -556,6 +556,11 @@ export const businessesRouter = createRouter({
       const [biz] = await db.select({ id: businesses.id }).from(businesses)
         .where(and(eq(businesses.id, input.businessId), eq(businesses.accountId, accountId))).limit(1);
       if (!biz) throw new Error("Business not found in this account");
+      await requireBusinessPermission(ctx.user!, input.businessId, PERMISSIONS.BUSINESS_MANAGE);
+      const [membership] = await db.select({ role: userBusinesses.role }).from(userBusinesses)
+        .where(and(eq(userBusinesses.userId, input.userId), eq(userBusinesses.businessId, input.businessId)))
+        .limit(1);
+      assertCanAssignRole(ctx.user!, membership?.role, "viewer");
       await db.update(userBusinesses).set({ isActive: false }).where(and(eq(userBusinesses.userId, input.userId), eq(userBusinesses.businessId, input.businessId)));
       return { success: true };
     }),
@@ -623,6 +628,7 @@ export const businessesRouter = createRouter({
         .where(and(eq(userBusinesses.userId, ctx.user!.id), eq(userBusinesses.businessId, businessId), eq(userBusinesses.isActive, true)))
         .limit(1);
       if (junction.length === 0) throw new Error("You do not have access to this business");
+      await requireAccountManager(ctx.user!.id, businessId);
 
       const code = generateReferralCode();
       await db.update(businesses).set({ referralCode: code }).where(eq(businesses.id, businessId));
@@ -689,16 +695,7 @@ export const businessesRouter = createRouter({
     .input(getDocumentsDetailedInputSchema)
     .query(async ({ input, ctx }) => {
       const db = getDb();
-      const userId = ctx.user!.id;
-      const access = await db.select().from(userBusinesses).where(and(
-        eq(userBusinesses.userId, userId),
-        eq(userBusinesses.businessId, input.businessId),
-        eq(userBusinesses.isActive, true),
-      )).limit(1);
-
-      if (access.length === 0) {
-        throw new Error("You do not have access to this business");
-      }
+      await requireBusinessPermission(ctx.user!, input.businessId, PERMISSIONS.BUSINESS_MANAGE);
 
       const rows = await db.select({
         id: businessDocuments.id,
@@ -738,15 +735,7 @@ export const businessesRouter = createRouter({
         throw new Error("Document not found");
       }
 
-      const access = await db.select().from(userBusinesses).where(and(
-        eq(userBusinesses.userId, userId),
-        eq(userBusinesses.businessId, doc.businessId),
-        eq(userBusinesses.isActive, true),
-      )).limit(1);
-
-      if (access.length === 0) {
-        throw new Error("You do not have access to this business");
-      }
+      await requireBusinessPermission(ctx.user!, doc.businessId, PERMISSIONS.BUSINESS_MANAGE);
 
       await logAudit({
         userId,
@@ -778,7 +767,7 @@ export const businessesRouter = createRouter({
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
       const userId = ctx.user!.id;
-      await assertBusinessMembership({ userId, businessId: input.businessId });
+      await requireBusinessPermission(ctx.user!, input.businessId, PERMISSIONS.BUSINESS_MANAGE);
       assertAllowedLogoMimeType(input.mimeType);
       assertLogoMaxSize(input.sizeBytes);
 
@@ -828,7 +817,7 @@ export const businessesRouter = createRouter({
     .input(getActiveLogoInputSchema)
     .query(async ({ input, ctx }) => {
       const db = getDb();
-      await assertBusinessMembership({ userId: ctx.user!.id, businessId: input.businessId });
+      await requireBusinessPermission(ctx.user!, input.businessId, PERMISSIONS.BUSINESS_MANAGE);
 
       const [row] = await db.select().from(businessLogos).where(and(
         eq(businessLogos.businessId, input.businessId),
@@ -844,7 +833,7 @@ export const businessesRouter = createRouter({
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
       const userId = ctx.user!.id;
-      await assertBusinessMembership({ userId, businessId: input.businessId });
+      await requireBusinessPermission(ctx.user!, input.businessId, PERMISSIONS.BUSINESS_MANAGE);
 
       await db.transaction(async (tx) => {
         const [activeLogo] = await tx.select().from(businessLogos).where(and(

@@ -1,5 +1,6 @@
 // ABOUTME: Exposes partner APIs for commissions and owner-partner allocation invite lifecycle operations.
 // ABOUTME: Keeps invite generation, claim, revoke, and allocation listings consistent with business access rows.
+import { ownAccount } from "./lib/account-roles";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { createRouter, authedQuery, adminProcedure } from "./middleware";
@@ -102,7 +103,8 @@ export const partnerRouter = createRouter({
         throw new TRPCError({ code: "FORBIDDEN", message: "Partner or admin access required" });
       }
       const db = getDb();
-      const partnerAccountId = ctx.user?.accountRefId ?? ctx.user?.currentBusiness?.accountRefId;
+      // The claim is for the partner's own account, not one they are working in.
+      const partnerAccountId = (await ownAccount(ctx.user!.id)).accountRefId;
       if (!partnerAccountId) {
         throw new Error("No partner account context available");
       }
@@ -239,7 +241,7 @@ export const partnerRouter = createRouter({
       throw new TRPCError({ code: "FORBIDDEN", message: "Owner or admin access required" });
     }
     const db = getDb();
-    const ownerAccountId = ctx.user?.accountRefId ?? ctx.user?.currentBusiness?.accountRefId;
+    const ownerAccountId = (await ownAccount(ctx.user!.id)).accountRefId;
     if (!ownerAccountId) {
       throw new Error("No owner account context available");
     }
@@ -275,7 +277,7 @@ export const partnerRouter = createRouter({
       throw new TRPCError({ code: "FORBIDDEN", message: "Partner or admin access required" });
     }
     const db = getDb();
-    const partnerAccountId = ctx.user?.accountRefId ?? ctx.user?.currentBusiness?.accountRefId;
+    const partnerAccountId = (await ownAccount(ctx.user!.id)).accountRefId;
     if (!partnerAccountId) {
       return [];
     }
@@ -310,10 +312,19 @@ export const partnerRouter = createRouter({
     const db = getDb();
     const userId = ctx.user!.id;
     // Include businesses where this user is the assigned partner OR the referring user
-    const clientBiz = await db.select().from(businesses).where(and(
+    const clientBiz = await db.select({
+      id: businesses.id,
+      name: businesses.name,
+      accountId: businesses.accountId,
+      plan: businesses.plan,
+      isActive: businesses.isActive,
+      isDemo: businesses.isDemo,
+      revSharePercent: businesses.revSharePercent,
+      createdAt: businesses.createdAt,
+    }).from(businesses).where(and(
       or(eq(businesses.partnerId, userId), eq(businesses.referredByUserId, userId)),
       isNull(businesses.deletedAt),
-    )).orderBy(sql`businesses.createdAt DESC`);
+    )).orderBy(desc(businesses.createdAt));
     // Deduplicate in case both conditions match
     const seen = new Set<number>();
     return clientBiz.filter((b) => {

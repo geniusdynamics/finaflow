@@ -28,6 +28,7 @@ import {
   type AccountSubType,
 } from "@db/schema";
 import { payBill } from "./bill-payment";
+import { ordinaryBill } from "./bill-visibility";
 import crypto from "crypto";
 import { env } from "./env";
 
@@ -205,7 +206,7 @@ export async function listAccountTransactions(
  */
 export async function listBills(businessId: number, options?: { updatedSince?: string; billId?: number }) {
   const db = getDb();
-  const conditions = [eq(bills.businessId, businessId), isNull(bills.deletedAt)];
+  const conditions = [eq(bills.businessId, businessId), isNull(bills.deletedAt), ordinaryBill()];
   if (options?.updatedSince) {
     conditions.push(gt(bills.updatedAt, new Date(options.updatedSince)));
   }
@@ -329,7 +330,7 @@ export async function payBillForBusiness(
   const [bill] = await db
     .select()
     .from(bills)
-    .where(and(eq(bills.id, input.billId), eq(bills.businessId, businessId), isNull(bills.deletedAt)))
+    .where(and(eq(bills.id, input.billId), eq(bills.businessId, businessId), isNull(bills.deletedAt), ordinaryBill()))
     .limit(1);
   if (!bill) throw new Error("Bill not found");
   if (!bill.locationId) throw new Error("Bill has no location");
@@ -561,7 +562,7 @@ export async function deleteDailySale(businessId: number, dailySaleId: number) {
 /** List expenses for FinaBill pull sync (billId lets FinaBill skip bill-payment expenses). */
 export async function listExpenses(businessId: number, options?: { updatedSince?: string }) {
   const db = getDb();
-  const conditions = [eq(expenses.businessId, businessId), isNull(expenses.deletedAt)];
+  const conditions = [eq(expenses.businessId, businessId), isNull(expenses.deletedAt), ordinaryBill(expenses.billId)];
   if (options?.updatedSince) {
     conditions.push(gt(expenses.updatedAt, new Date(options.updatedSince)));
   }
@@ -987,6 +988,7 @@ export async function upsertBill(
         eq(bills.businessId, businessId),
         eq(bills.externalSystem, "finabill"),
         eq(bills.externalId, externalId),
+        ordinaryBill(),
         isNull(bills.deletedAt),
       ),
     )

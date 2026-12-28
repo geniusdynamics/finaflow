@@ -142,6 +142,8 @@ async function buildUserContext(user: User): Promise<TrpcContext["user"]> {
     ...user,
     currentBusinessId,
     currentBusiness,
+    // The saved copy follows business switching and can outlast the access behind it.
+    accountRefId: currentBusiness?.accountRefId ?? null,
     businessIds: bizIds,
     assignedLocationIds,
     enforceUserLocation,

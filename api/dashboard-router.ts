@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { createRouter, authedQuery, ownerQuery, getCurrentBusinessLocationIds, getRolePermissionsWithCache, PERMISSIONS } from "./middleware";
+import { createRouter, authedQuery, ownerQuery, getCurrentBusinessLocationIds, requireAuthorizedLocation, getRolePermissionsWithCache, PERMISSIONS } from "./middleware";
 import { TRPCError } from "@trpc/server";
 import { assertBusinessMember, type Caller } from "./lib/tenant-scope";
 import { getDb } from "./queries/connection";
@@ -26,6 +26,7 @@ export const dashboardRouter = createRouter({
       const db = getDb();
       let locationFilter: number[] | null = null;
       if (input.locationId) {
+        await requireAuthorizedLocation(ctx, input.locationId);
         locationFilter = [input.locationId];
       } else {
         locationFilter = await getCurrentBusinessLocationIds(ctx);
@@ -126,6 +127,7 @@ export const dashboardRouter = createRouter({
       const db = getDb();
       let locationFilter: number[] | null = null;
       if (input.locationId) {
+        await requireAuthorizedLocation(ctx, input.locationId);
         locationFilter = [input.locationId];
       } else {
         locationFilter = await getCurrentBusinessLocationIds(ctx);
@@ -251,6 +253,7 @@ export const dashboardRouter = createRouter({
       const date = input.date;
       let locationFilter: number[] | null = null;
       if (input.locationId) {
+        await requireAuthorizedLocation(ctx, input.locationId);
         locationFilter = [input.locationId];
       } else {
         locationFilter = await getCurrentBusinessLocationIds(ctx);
