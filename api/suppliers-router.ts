@@ -172,6 +172,7 @@ export const suppliersRouter = createRouter({
         const [result] = await tx.insert(bills).values({
           locationId: input.locationId,
           supplierId: input.supplierId,
+          businessId: sup.businessId,
           billNumber,
           description: input.description,
           amount: input.amount,

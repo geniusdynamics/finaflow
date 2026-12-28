@@ -752,6 +752,8 @@ export async function importStatements(input: {
 
 export async function listStatementImports(input: {
   businessId: number;
+  /** Branches the caller may read; an empty list reads nothing. Omit only for business-wide callers. */
+  locationIds?: number[];
   locationId?: number;
   provider?: string;
   batchRef?: string;
@@ -763,6 +765,7 @@ export async function listStatementImports(input: {
     eq(statementImports.businessId, input.businessId),
     isNull(statementImports.deletedAt),
   ];
+  if (input.locationIds) conditions.push(inArray(statementImports.locationId, input.locationIds));
   if (input.locationId) conditions.push(eq(statementImports.locationId, input.locationId));
   if (input.provider) conditions.push(eq(statementImports.provider, input.provider));
   if (input.batchRef) conditions.push(eq(statementImports.batchRef, input.batchRef));

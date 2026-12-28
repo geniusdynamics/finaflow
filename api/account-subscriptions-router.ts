@@ -16,22 +16,13 @@ import {
 } from "./lib/subscriptions";
 import { getAccountSubscription, getAccountUsage } from "./lib/account-subscriptions";
 import { logAudit } from "./lib/audit";
+import { accountManagerBusiness, requireAccountManager } from "./lib/account-roles";
 import {
   applyAccountReferral,
   getAccountReferralSummary,
   getCurrentUserLeadContact,
   markLeadConverted,
 } from "./lib/leads";
-
-async function getCurrentBusiness(
-  db: ReturnType<typeof import("./queries/connection").getDb>,
-  businessId: number,
-) {
-  const [business] = await db.select().from(businesses)
-    .where(and(eq(businesses.id, businessId), isNull(businesses.deletedAt)))
-    .limit(1);
-  return business ?? null;
-}
 
 export const accountSubscriptionsRouter = createRouter({
   mySubscription: authedQuery.query(async ({ ctx }) => {
@@ -43,8 +34,7 @@ export const accountSubscriptionsRouter = createRouter({
     if (!syncedBusiness) return null;
 
     const resolved = await getAccountSubscription(db, {
-      accountRefId: ctx.user?.accountRefId ?? ctx.user?.currentBusiness?.accountRefId ?? syncedBusiness.accountRefId ?? null,
-      accountId: ctx.user?.accountId ?? ctx.user?.currentBusiness?.accountId ?? syncedBusiness.accountId ?? null,
+      accountId: syncedBusiness.accountId,
       fallbackBusinessId: businessId,
     });
 
@@ -56,7 +46,7 @@ export const accountSubscriptionsRouter = createRouter({
       .where(and(eq(locations.businessId, businessId), isNull(locations.deletedAt)));
     const paymentMethodOnFile = await hasPaymentMethodOnFile(
       db,
-      resolved.source === "account" ? resolved.account.id : syncedBusiness.accountRefId ?? null,
+      resolved.source === "account" ? resolved.account.id : null,
       businessId,
     );
     const subscriptionState = getSubscriptionState(
@@ -64,7 +54,6 @@ export const accountSubscriptionsRouter = createRouter({
     );
 
     const referralSummary = await getAccountReferralSummary(db, {
-      accountRefId: resolved.source === "account" ? resolved.account.id : syncedBusiness.accountRefId ?? null,
       accountId,
       currentBusinessId: businessId,
     });
@@ -86,6 +75,7 @@ export const accountSubscriptionsRouter = createRouter({
     return {
       accountId,
       plan,
+      canManagePlan: Boolean(await accountManagerBusiness(ctx.user!.id, businessId)),
       planLabel: planInfo.label,
       maxBusinesses,
       maxUsers,
@@ -128,17 +118,17 @@ export const accountSubscriptionsRouter = createRouter({
       const db = getDb();
       const businessId = ctx.user?.currentBusiness?.id ?? ctx.user?.currentBusinessId;
       if (!businessId) throw new TRPCError({ code: "BAD_REQUEST", message: "No active business selected" });
+      await requireAccountManager(ctx.user!.id, businessId);
 
       const syncedBusiness = await syncTrialState(db, businessId);
       if (!syncedBusiness) throw new TRPCError({ code: "NOT_FOUND", message: "Business not found" });
 
       const resolved = await getAccountSubscription(db, {
-        accountRefId: ctx.user?.accountRefId ?? syncedBusiness.accountRefId ?? null,
-        accountId: ctx.user?.accountId ?? syncedBusiness.accountId,
+        accountId: syncedBusiness.accountId,
         fallbackBusinessId: businessId,
       });
-      const accountId = resolved.source === "account" ? resolved.account.accountId : syncedBusiness.accountId;
-      const accountRefId = resolved.source === "account" ? resolved.account.id : syncedBusiness.accountRefId ?? null;
+      const accountId = syncedBusiness.accountId;
+      const accountRefId = resolved.source === "account" ? resolved.account.id : null;
 
       const accountBusinesses = await db
         .select({
@@ -146,11 +136,7 @@ export const accountSubscriptionsRouter = createRouter({
           referredByBusinessId: businesses.referredByBusinessId,
         })
         .from(businesses)
-        .where(
-          accountRefId
-            ? and(eq(businesses.accountRefId, accountRefId), isNull(businesses.deletedAt))
-            : and(eq(businesses.accountId, accountId), isNull(businesses.deletedAt))
-        );
+        .where(and(eq(businesses.accountId, accountId), isNull(businesses.deletedAt)));
 
       if (accountBusinesses.some((business) => business.referredByBusinessId)) {
         throw new TRPCError({ code: "BAD_REQUEST", message: "Referred By has already been set for this account" });
@@ -176,7 +162,6 @@ export const accountSubscriptionsRouter = createRouter({
       }
 
       await applyAccountReferral(db, {
-        accountRefId,
         accountId,
         referredByBusinessId: referrer.id,
         referredByUserId: referrer.partnerId ?? null,
@@ -221,12 +206,11 @@ export const accountSubscriptionsRouter = createRouter({
       const businessId = ctx.user?.currentBusiness?.id ?? ctx.user?.currentBusinessId;
       if (!businessId) throw new Error("No active business selected");
 
-      const business = await getCurrentBusiness(db, businessId);
-      if (!business) throw new Error("Business not found");
+      // The account changed is the one this business belongs to.
+      const business = await requireAccountManager(ctx.user!.id, businessId);
 
       const resolved = await getAccountSubscription(db, {
-        accountRefId: ctx.user?.accountRefId ?? business.accountRefId ?? null,
-        accountId: ctx.user?.accountId ?? business.accountId,
+        accountId: business.accountId,
         fallbackBusinessId: businessId,
       });
       const targetPlan = getPlanConfig(input.plan);
@@ -306,6 +290,7 @@ export const accountSubscriptionsRouter = createRouter({
       const businessId = ctx.user?.currentBusiness?.id ?? ctx.user?.currentBusinessId;
       if (!businessId) throw new Error("No active business selected");
 
+      await requireAccountManager(ctx.user!.id, businessId);
       const result = await extendBusinessTrial(db, businessId);
       await logAudit({
         userId: ctx.user!.id,

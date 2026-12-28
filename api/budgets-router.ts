@@ -2,6 +2,7 @@
 // ABOUTME: All procedures require budget:manage permission and are scoped to the active business locations.
 import { z } from "zod";
 import { createRouter, budgetManage, budgetView, authedQuery, getCurrentBusinessLocationIds } from "./middleware";
+import { requireUsableCategory } from "./lib/record-scope";
 import { getDb } from "./queries/connection";
 import { budgetPlans, budgetPlanBuckets, budgetBucketLines, expenseCategories, businesses, type InsertBudgetPlan } from "@db/schema";
 import { eq, and, isNull, sql, inArray } from "drizzle-orm";
@@ -56,6 +57,7 @@ export const budgetsRouter = createRouter({
       const uniqueLocIds = [...new Set(validatedLocIds)];
       validatePeriod(input.period);
       validateBudgetLines(input.lines);
+      for (const line of input.lines) await requireUsableCategory(ctx, line.categoryId);
       const fiscalStartMonth = getFiscalYearStart();
       const buckets = generateTrackedBuckets(input.period as Period, fiscalStartMonth);
       const created = await db.transaction(async (tx) => {
@@ -152,6 +154,7 @@ export const budgetsRouter = createRouter({
       const db = getDb();
       const plan = await requirePlanAccess(ctx, input.planId);
       validateBudgetLines(input.lines);
+      for (const line of input.lines) await requireUsableCategory(ctx, line.categoryId);
       const [bucket] = await db.select().from(budgetPlanBuckets).where(and(eq(budgetPlanBuckets.id, input.bucketId), eq(budgetPlanBuckets.planId, plan.id))).limit(1);
       if (!bucket) { throw new TRPCError({ code: "NOT_FOUND", message: "Bucket not found for this plan" }); }
       await db.transaction(async (tx) => {

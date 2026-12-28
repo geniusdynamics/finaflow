@@ -940,7 +940,7 @@ export const subscriptionsRouter = createRouter({
       const today = todayStr();
       const conditions = await scopeConditions(ctx, businessId, input ?? {});
       const rows = await db.select().from(subscriptions).where(and(...conditions));
-      return computeStats(rows, businessId, today);
+      return computeStats(rows, businessId, await getCurrentBusinessLocationIds(ctx), today);
     }),
 
   /**
@@ -963,9 +963,11 @@ export const subscriptionsRouter = createRouter({
         .limit(1);
       if (!plan) throw new Error("Budget plan not found");
       if (plan.status !== "draft") throw new Error("Only draft budget plans can be auto-provisioned");
-      if (plan.locationId != null) await requireAuthorizedLocation(ctx, plan.locationId);
+      // A plan is owned through its branch; one without a branch belongs to nobody.
+      if (plan.locationId == null) throw new Error("Budget plan not found");
+      await requireAuthorizedLocation(ctx, plan.locationId);
 
-      const conditions = await scopeConditions(ctx, businessId, plan.locationId != null ? { locationId: plan.locationId } : {});
+      const conditions = await scopeConditions(ctx, businessId, { locationId: plan.locationId });
       const rows = await db.select().from(subscriptions).where(and(...conditions));
       const [base, names] = await Promise.all([getBaseCurrency(db, businessId), loadNameMaps(db, businessId)]);
       const rates = await buildRateMap(rows.map((r) => r.currency), base);
@@ -1045,7 +1047,7 @@ function pickAuditValues(row: Subscription, changes: Partial<Subscription>): Rec
   return out;
 }
 
-async function computeStats(rows: Subscription[], businessId: number, today: string) {
+async function computeStats(rows: Subscription[], businessId: number, locationIds: number[], today: string) {
   const db = getDb();
   const [names, base, defaultNotifyDaysRaw] = await Promise.all([
     loadNameMaps(db, businessId),
@@ -1107,7 +1109,7 @@ async function computeStats(rows: Subscription[], businessId: number, today: str
   }
   const projection = projectMonths(schedule, 12, today);
 
-  const budgetByMonth = await getSubscriptionBudgetByMonth(businessId, rows, projection.map((p) => p.month));
+  const budgetByMonth = await getSubscriptionBudgetByMonth(locationIds, rows, projection.map((p) => p.month));
   const monthStats = await buildMonthStats({
     rows: decorated.filter((r) => r.status === "active"),
     rates,
@@ -1267,14 +1269,14 @@ async function buildMonthStats(args: {
  * (wrapping when startMonth > endMonth crosses the year boundary).
  */
 async function getSubscriptionBudgetByMonth(
-  businessId: number,
+  locationIds: number[],
   rows: Subscription[],
   months: string[],
 ): Promise<Map<string, Decimal>> {
   const db = getDb();
   const out = new Map<string, Decimal>();
   const categoryIds = [...new Set(rows.map((r) => r.categoryId).filter((v): v is number => v != null))];
-  if (categoryIds.length === 0 || months.length === 0) return out;
+  if (locationIds.length === 0 || categoryIds.length === 0 || months.length === 0) return out;
 
   const years = [...new Set(months.map((m) => Number(m.slice(0, 4))))];
   const plans = await db
@@ -1282,6 +1284,7 @@ async function getSubscriptionBudgetByMonth(
     .from(budgetPlans)
     .where(
       and(
+        inArray(budgetPlans.locationId, locationIds),
         inArray(budgetPlans.fiscalYearStart, years),
         inArray(budgetPlans.status, ["active", "locked"]),
         isNull(budgetPlans.deletedAt),

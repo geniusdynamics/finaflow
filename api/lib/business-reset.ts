@@ -67,7 +67,6 @@ import {
   mobileWalletReconciliation,
   statementImports,
   walletCategoryRules,
-  mpesaReconciliation,
   mpesaTransactions,
   notifications,
   payrollAdvances,
@@ -76,11 +75,11 @@ import {
   providerConfigs,
   purchaseOrderItems,
   purchaseOrders,
-  quickActionsLog,
   recurringBillTemplates,
   supplierPriceHistory,
   suppliers,
   webhookDeliveries,
+  webhooks,
 } from "@db/schema";
 import type { DbClient } from "./account-subscriptions";
 
@@ -589,26 +588,18 @@ export async function resetBusinessTransactions(input: {
     // 7a. notifications (transient, location-scoped)
     await deleteLocationScoped("notifications", notifications);
 
-    // 7b. quick_actions_log (transient, user-scoped but business-specific)
-    const quickDeleted = await tx
-      .delete(quickActionsLog)
-      .where(sql`${quickActionsLog.createdAt} < ${now}`)
-      .returning({ id: quickActionsLog.id });
-    results.quick_actions_log = { count: quickDeleted.length };
-
-    // 7c. webhook_deliveries (transient)
+    // 7b-7d. quick_actions_log and mpesa_reconciliation name no business, so their rows cannot
+    // be attributed and are left alone. Deliveries follow the business's own webhooks.
+    results.quick_actions_log = { count: 0 };
     const whDeleted = await tx
       .delete(webhookDeliveries)
-      .where(sql`${webhookDeliveries.createdAt} < ${now}`)
+      .where(inArray(
+        webhookDeliveries.webhookId,
+        tx.select({ id: webhooks.id }).from(webhooks).where(eq(webhooks.businessId, input.businessId)),
+      ))
       .returning({ id: webhookDeliveries.id });
     results.webhook_deliveries = { count: whDeleted.length };
-
-    // 7d. mpesa_reconciliation (transient, date-scoped)
-    const mpesaRecDeleted = await tx
-      .delete(mpesaReconciliation)
-      .where(sql`1=1`)
-      .returning({ id: mpesaReconciliation.id });
-    results.mpesa_reconciliation = { count: mpesaRecDeleted.length };
+    results.mpesa_reconciliation = { count: 0 };
 
     // 7e. mobile_wallet_reconciliation (business-scoped)
     const walletRecDeleted = await tx
@@ -621,7 +612,7 @@ export async function resetBusinessTransactions(input: {
     const configDeleted = await tx
       .update(providerConfigs)
       .set({ deletedAt: now, isActive: false })
-      .where(sql`1=1`)
+      .where(inArray(providerConfigs.locationId, locationIds))
       .returning({ id: providerConfigs.id });
     results.provider_configs = { count: configDeleted.length };
 

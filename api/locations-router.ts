@@ -79,8 +79,8 @@ export const locationsRouter = createRouter({
       await assertCanCreateLocation(
         db,
         businessId,
-        ctx.user?.accountId ?? ctx.user?.currentBusiness?.accountId ?? "",
-        ctx.user?.accountRefId ?? ctx.user?.currentBusiness?.accountRefId ?? null,
+        ctx.user?.currentBusiness?.accountId ?? "",
+        ctx.user?.currentBusiness?.accountRefId ?? null,
       );
 
       const [result] = await db.transaction(async (tx) => {

@@ -1,6 +1,6 @@
 import { assertBusinessOperational } from "./account-access";
 import bcrypt from "bcryptjs";
-import { eq, and, isNull, sql } from "drizzle-orm";
+import { eq, and, or, gt, isNull } from "drizzle-orm";
 import { getDb } from "../queries/connection";
 import { apiKeys } from "@db/schema";
 import { env } from "./env";
@@ -53,7 +53,7 @@ function notExpiredCondition() {
   return and(
     isNull(apiKeys.deletedAt),
     eq(apiKeys.isActive, true),
-    sql`${apiKeys.expiresAt} IS NULL OR ${apiKeys.expiresAt} > NOW()`
+    or(isNull(apiKeys.expiresAt), gt(apiKeys.expiresAt, new Date()))
   );
 }
 

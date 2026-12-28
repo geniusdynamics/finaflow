@@ -19,7 +19,7 @@ async function migrateExistingData(businessId: number, locationIds: number[]) {
     .select()
     .from(accounts)
     .where(and(
-      sql`${accounts.businessId} = ${businessId} OR ${accounts.businessId} IS NULL`,
+      sql`(${accounts.businessId} = ${businessId} OR ${accounts.businessId} IS NULL)`,
       sql`${accounts.accountType} IS NULL`
     ));
 

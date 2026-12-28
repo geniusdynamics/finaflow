@@ -6,10 +6,10 @@ import { eq, and, inArray, isNull, desc, sql } from "drizzle-orm";
 import { d } from "./lib/decimal";
 import { notFutureDateString, optionalNotFutureDateString } from "./lib/future-date";
 import { logAudit } from "./lib/audit";
-import { ensureSystemAccount } from "./lib/accounting-accounts";
+import { categoryExpenseAccountId, ensureSystemAccount } from "./lib/accounting-accounts";
 import { getExpenseAccountSubType } from "./lib/accounting-maps";
 import { payBill } from "./lib/bill-payment";
-import { reverseLedgerEntriesForTransaction } from "./lib/accounting-reversal";
+import { findRecordLedgerRows, reverseRecordLedgerRows } from "./lib/accounting-reversal";
 import { triggerExpenseCreated } from "./lib/webhook-triggers";
 import { TRPCError } from "@trpc/server";
 import { getMembership, requireCurrentBusiness, requireOwnAccount, requireUsableCategory } from "./lib/record-scope";
@@ -480,7 +480,7 @@ export const expensesRouter = createRouter({
                 );
               }
 
-              const expenseAccountId = category[0].defaultAccountId;
+              const expenseAccountId = await categoryExpenseAccountId(tx, businessId, { ...category[0], defaultAccountId: category[0].defaultAccountId });
 
               if (expenseAccountId !== accountId) {
                 const expenseAcct = await tx.select().from(accounts).where(eq(accounts.id, expenseAccountId)).limit(1);
@@ -546,31 +546,17 @@ export const expensesRouter = createRouter({
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
       const expense = await requireAuthorizedEntity(ctx, expenses, input.id);
-      const expenseLedgerFilter = and(
-        eq(ledgerEntries.transactionId, input.id),
-        eq(ledgerEntries.transactionType, "expense" as any),
-        isNull(ledgerEntries.deletedAt),
-      );
-      const existingLedger = await db
-        .select({ id: ledgerEntries.id })
-        .from(ledgerEntries)
-        .where(expenseLedgerFilter)
-        .limit(1);
-
-      if (existingLedger[0] && !expense.reversedAt) {
+      const businessId = await requireCurrentBusiness(ctx);
+      const { originals, reversals } = await findRecordLedgerRows(db, { kind: "expense", id: input.id, businessId });
+      if (originals.length > 0 && !expense.reversedAt) {
         throw new Error("Posted expenses cannot be deleted. Reverse the posted entry instead.");
       }
+      const ledgerIds = [...originals, ...reversals].map((entry) => entry.id);
 
       await db.transaction(async (tx) => {
-        await tx
-          .update(ledgerEntries)
-          .set({ deletedAt: new Date() })
-          .where(
-            and(
-              eq(ledgerEntries.transactionId, input.id),
-              eq(ledgerEntries.transactionType, "expense" as any),
-            ),
-          );
+        if (ledgerIds.length > 0) {
+          await tx.update(ledgerEntries).set({ deletedAt: new Date() }).where(inArray(ledgerEntries.id, ledgerIds));
+        }
         await tx
           .update(expenseItems)
           .set({ deletedAt: new Date() })
@@ -586,18 +572,18 @@ export const expensesRouter = createRouter({
       const db = getDb();
       const expense = await requireAuthorizedEntity(ctx, expenses, input.id);
 
+      const businessId = await requireCurrentBusiness(ctx);
       if (expense.reversedAt) {
         throw new Error("This expense has already been reversed.");
       }
 
       await db.transaction(async (tx) => {
-await reverseLedgerEntriesForTransaction({
+await reverseRecordLedgerRows({
           db: tx,
-          transactionId: input.id,
+          record: { kind: "expense", id: input.id, businessId },
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
           userId: (ctx as any).user?.id ?? 1,
           reason: input.reason,
-          transactionTypes: ["expense"],
         });
 
         await tx

@@ -347,7 +347,7 @@ export const localAuthRouter = createRouter({
       const currentBusinessRows = await db.select().from(businesses)
         .where(and(eq(businesses.id, preferredBusinessId), isNull(businesses.deletedAt)))
         .limit(1);
-      const currentBusiness = currentBusinessRows[0] ?? accountBusiness;
+      const currentBusiness = currentBusinessRows[0] ?? (bizIds.includes(accountBusiness.id) ? accountBusiness : null);
       const accountRefId = user.accountRefId ?? account?.id ?? currentBusiness?.accountRefId ?? null;
 
       await db.update(users).set({

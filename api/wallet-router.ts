@@ -6,7 +6,7 @@ import { TRPCError } from "@trpc/server";
 import { createRouter, walletQuery, walletImport, walletAdmin, getCurrentBusinessLocationIds, requireAuthorizedLocation, requireAuthorizedEntity, requireAuthorizedBusinessEntity } from "./middleware";
 import { getDb } from "./queries/connection";
 import { mobileWalletTransactions, mobileWalletProviders, mobileWalletDailyLedger, mobileWalletReconciliation, providerConfigs, expenses, suppliers, accounts, ledgerEntries, locations, expenseCategories } from "@db/schema";
-import { eq, and, isNull, desc, sql, getTableColumns } from "drizzle-orm";
+import { eq, and, or, isNull, desc, sql, inArray, getTableColumns } from "drizzle-orm";
 import { walletRegistry } from "./lib/mobile-wallet/provider-registry";
 import { statementsRouter } from "./statements-router";
 import { requireOwnAccount, requireUsableCategory } from "./lib/record-scope";
@@ -420,7 +420,7 @@ export const walletRouter = createRouter({
           await tx.update(locations).set({ nextExpenseNumber: nextNum + 1 }).where(eq(locations.id, input.locationId));
 
           const [result] = await tx.insert(expenses).values({
-            locationId: input.locationId, categoryId: input.categoryId,
+            locationId: input.locationId, businessId: loc[0]?.businessId, categoryId: input.categoryId,
             supplierId: input.supplierId, amount,
             expenseNumber,
             description: input.description || txn.description || `${txn.provider} ${txn.txnType}`,
@@ -655,7 +655,12 @@ export const walletRouter = createRouter({
         }
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const conditions: any[] = [eq(mobileWalletReconciliation.businessId, businessId)];
-        if (input?.locationId) conditions.push(eq(mobileWalletReconciliation.locationId, input.locationId));
+        // Rows without a branch are business-wide; branch rows follow the caller's branches.
+      conditions.push(or(
+        isNull(mobileWalletReconciliation.locationId),
+        inArray(mobileWalletReconciliation.locationId, await getCurrentBusinessLocationIds(ctx)),
+      ));
+      if (input?.locationId) conditions.push(eq(mobileWalletReconciliation.locationId, input.locationId));
         if (input?.provider) conditions.push(eq(mobileWalletReconciliation.provider, input.provider));
         if (input?.dateFrom) conditions.push(sql`${mobileWalletReconciliation.txnDate} >= ${input.dateFrom}`);
         if (input?.dateTo) conditions.push(sql`${mobileWalletReconciliation.txnDate} <= ${input.dateTo}`);

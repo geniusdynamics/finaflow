@@ -1,18 +1,57 @@
 import { z } from "zod";
 import { createRouter, billQuery, billAccess, billCreate, billPay, getCurrentBusinessLocationIds, getRolePermissionsWithCache, requireAuthorizedLocation, requireAuthorizedEntity, requireAuthorizedBusinessEntity, PERMISSIONS } from "./middleware";
 import { getDb } from "./queries/connection";
-import { bills, billPayments, billItems, masterItems, suppliers, accounts, ledgerEntries, recurringBillTemplates, attachments, locations, expenseCategories, debts } from "@db/schema";
-import { eq, and, or, isNull, desc, sql, inArray } from "drizzle-orm";
+import { bills, billPayments, billItems, payrollPeriods, suppliers, accounts, ledgerEntries, recurringBillTemplates, attachments, locations, expenseCategories, debts } from "@db/schema";
+import { eq, and, isNull, isNotNull, desc, sql, inArray, notInArray, type SQL } from "drizzle-orm";
 import { d } from "./lib/decimal";
 import { notFutureDateString } from "./lib/future-date";
-import { ensureSystemAccount } from "./lib/accounting-accounts";
+import { categoryExpenseAccountId, ensureSystemAccount } from "./lib/accounting-accounts";
 import { getExpenseAccountSubType } from "./lib/accounting-maps";
-import { reverseLedgerEntriesForTransaction } from "./lib/accounting-reversal";
+import { findRecordLedgerRows, reverseRecordLedgerRows } from "./lib/accounting-reversal";
 import { payBill } from "./lib/bill-payment";
-import { requireOwnAccount, requireUsableCategory } from "./lib/record-scope";
+import { requireCurrentBusiness, requireOwnAccount, requireUsableCategory } from "./lib/record-scope";
 import { clearNotificationsForBill } from "./lib/notification-clearance";
 import { triggerBillPaid } from "./lib/webhook-triggers";
 import type { DbClient } from "./lib/account-subscriptions";
+
+/**
+ * Remembered items as the caller's own branches billed them, most used first. Payroll bills are
+ * left out: their lines are employees and pay, not purchases.
+ */
+async function rememberedItems(ctx: Parameters<typeof getCurrentBusinessLocationIds>[0], match: SQL, limit: number) {
+  const locIds = await getCurrentBusinessLocationIds(ctx);
+  if (locIds.length === 0) return [];
+  const db = getDb();
+  const payrollBills = db.select({ id: payrollPeriods.generatedBillId }).from(payrollPeriods)
+    .where(and(inArray(payrollPeriods.locationId, locIds), isNotNull(payrollPeriods.generatedBillId)));
+  const used = await db.select({
+    name: billItems.itemName,
+    latestLineId: sql<number>`MAX(${billItems.id})`.mapWith(Number),
+    usageCount: sql<number>`COUNT(*)`.mapWith(Number),
+  }).from(billItems)
+    .innerJoin(bills, eq(bills.id, billItems.billId))
+    .where(and(inArray(bills.locationId, locIds), notInArray(bills.id, payrollBills), isNull(billItems.deletedAt), match))
+    .groupBy(billItems.itemName)
+    .orderBy(desc(sql`COUNT(*)`), billItems.itemName)
+    .limit(limit);
+  if (used.length === 0) return [];
+  const lines = await db.select({
+    id: billItems.id, unitPrice: billItems.unitPrice, categoryId: billItems.categoryId, supplierId: bills.supplierId,
+  }).from(billItems)
+    .innerJoin(bills, eq(bills.id, billItems.billId))
+    .where(inArray(billItems.id, used.map((item) => item.latestLineId)));
+  return used.map((item) => {
+    const line = lines.find((candidate) => candidate.id === item.latestLineId);
+    return {
+      id: item.latestLineId,
+      name: item.name,
+      usageCount: item.usageCount,
+      lastUnitPrice: line?.unitPrice ?? null,
+      lastCategoryId: line?.categoryId ?? null,
+      lastSupplierId: line?.supplierId ?? null,
+    };
+  });
+}
 
 type BillInsert = typeof bills.$inferInsert;
 type LedgerEntryInsert = typeof ledgerEntries.$inferInsert;
@@ -251,7 +290,7 @@ export const billsRouter = createRouter({
 
         let expenseAccountId: number | undefined;
         if (expenseCategory[0]?.defaultAccountId) {
-          expenseAccountId = expenseCategory[0].defaultAccountId;
+          expenseAccountId = await categoryExpenseAccountId(tx, businessId, { ...expenseCategory[0], defaultAccountId: expenseCategory[0].defaultAccountId });
         } else if (resolvedCategoryId) {
           const accountingClass = expenseCategory[0]?.accountingClass || "operating_expense";
           expenseAccountId = (await ensureSystemAccount({
@@ -494,38 +533,17 @@ export const billsRouter = createRouter({
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
       const bill = await requireAuthorizedEntity(ctx, bills, input.id);
-const billLedgerTypes = or(
-        eq(ledgerEntries.transactionType, "expense" as any),
-        eq(ledgerEntries.transactionType, "bill_payment" as any),
-      );
-      const billLedgerFilter = and(
-        eq(ledgerEntries.transactionId, input.id),
-        billLedgerTypes,
-        isNull(ledgerEntries.deletedAt),
-      );
-      const existingLedger = await db
-        .select({ id: ledgerEntries.id })
-        .from(ledgerEntries)
-        .where(billLedgerFilter)
-        .limit(1);
-
-      if (existingLedger[0] && !bill.reversedAt) {
+      const businessId = await requireCurrentBusiness(ctx);
+      const { originals, reversals } = await findRecordLedgerRows(db, { kind: "bill", id: input.id, businessId });
+      if (originals.length > 0 && !bill.reversedAt) {
         throw new Error("Posted bills cannot be deleted. Reverse the posted entry instead.");
       }
+      const ledgerIds = [...originals, ...reversals].map((entry) => entry.id);
 
       await db.transaction(async (tx) => {
-        await tx
-          .update(ledgerEntries)
-          .set({ deletedAt: new Date() })
-          .where(
-            and(
-              eq(ledgerEntries.transactionId, input.id),
-              or(
-                eq(ledgerEntries.transactionType, "expense" as any),
-                eq(ledgerEntries.transactionType, "bill_payment" as any),
-              ),
-            ),
-          );
+        if (ledgerIds.length > 0) {
+          await tx.update(ledgerEntries).set({ deletedAt: new Date() }).where(inArray(ledgerEntries.id, ledgerIds));
+        }
         await tx
           .update(billItems)
           .set({ deletedAt: new Date() })
@@ -541,6 +559,7 @@ const billLedgerTypes = or(
       const db = getDb();
       const bill = await requireAuthorizedEntity(ctx, bills, input.id);
 
+      const businessId = await requireCurrentBusiness(ctx);
       if (bill.reversedAt) {
         throw new Error("This bill has already been reversed.");
       }
@@ -556,13 +575,12 @@ const billLedgerTypes = or(
       }
 
       await db.transaction(async (tx) => {
-await reverseLedgerEntriesForTransaction({
+await reverseRecordLedgerRows({
           db: tx,
-          transactionId: input.id,
+          record: { kind: "bill", id: input.id, businessId },
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
           userId: (ctx as any).user?.id ?? 1,
           reason: input.reason,
-          transactionTypes: ["expense", "bill_payment"],
         });
 
         await tx
@@ -601,19 +619,6 @@ await reverseLedgerEntriesForTransaction({
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
       } as any).returning();
 
-      const existing = await db.select().from(masterItems).where(eq(masterItems.name, input.itemName)).limit(1);
-      if (existing.length > 0) {
-        await db.update(masterItems).set({
-          lastUnitPrice: input.unitPrice, lastCategoryId: input.categoryId,
-          usageCount: (existing[0].usageCount || 0) + 1,
-        }).where(eq(masterItems.id, existing[0].id));
-      } else {
-        await db.insert(masterItems).values({
-          name: input.itemName, lastUnitPrice: input.unitPrice,
-          lastCategoryId: input.categoryId, usageCount: 1,
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-        } as any).returning();
-      }
       return { id: result.id, success: true };
     }),
 
@@ -631,21 +636,14 @@ await reverseLedgerEntriesForTransaction({
 
   searchMasterItems: billQuery
     .input(z.object({ query: z.string().min(1) }))
-    .query(async ({ input }) => {
-      const db = getDb();
-      return db.select().from(masterItems).where(
-        and(sql`LOWER(${masterItems.name}) LIKE LOWER(${"%" + input.query + "%"})`, isNull(masterItems.deletedAt))
-      ).orderBy(desc(masterItems.usageCount)).limit(10);
-    }),
+    .query(async ({ input, ctx }) =>
+      rememberedItems(ctx, sql`LOWER(${billItems.itemName}) LIKE LOWER(${"%" + input.query + "%"})`, 10)),
 
   getMasterItem: billQuery
     .input(z.object({ name: z.string().min(1) }))
-    .query(async ({ input }) => {
-      const db = getDb();
-      const items = await db.select().from(masterItems).where(
-        and(eq(masterItems.name, input.name), isNull(masterItems.deletedAt))
-      ).limit(1);
-      return items[0] ?? null;
+    .query(async ({ input, ctx }) => {
+      const [item] = await rememberedItems(ctx, eq(billItems.itemName, input.name), 1);
+      return item ?? null;
     }),
 
   listRecurring: billQuery

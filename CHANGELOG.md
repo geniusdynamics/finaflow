@@ -7,6 +7,11 @@
 - Added regression coverage for business selection, API keys, journal posting
   and unposting, and staff access when a partner manages payroll.
 
+## [1.8.2] - 2026-12-28
+
+### Fixed
+- Tighten record scoping.
+
 ## [1.8.1] - 2026-12-27
 
 ### Changed

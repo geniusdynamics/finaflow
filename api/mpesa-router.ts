@@ -304,7 +304,7 @@ export const mpesaRouter = createRouter({
         await tx.update(locations).set({ nextExpenseNumber: nextNum + 1 }).where(eq(locations.id, input.locationId));
 
         const [result] = await tx.insert(expenses).values({
-          locationId: input.locationId, categoryId: input.categoryId,
+          locationId: input.locationId, businessId: loc[0]?.businessId, categoryId: input.categoryId,
           supplierId: input.supplierId, amount,
           expenseNumber,
           description: input.description || txn.description || `M-PESA ${txn.txnType}`,

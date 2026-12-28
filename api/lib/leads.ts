@@ -125,59 +125,30 @@ export async function markLeadConverted(
 export async function applyAccountReferral(
   db: DbClient,
   params: {
-    accountRefId?: number | null;
-    accountId?: string | null;
+    accountId: string;
     referredByBusinessId: number;
     referredByUserId?: number | null;
   },
 ) {
-  let targetAccountRefId = params.accountRefId ?? null;
-  let targetAccountId = params.accountId ?? null;
-
-  if (!targetAccountRefId && targetAccountId) {
-    const [account] = await db
-      .select({ id: customerAccounts.id })
-      .from(customerAccounts)
-      .where(and(eq(customerAccounts.accountId, targetAccountId), isNull(customerAccounts.deletedAt)))
-      .limit(1);
-    targetAccountRefId = account?.id ?? null;
-  }
-
-  if (!targetAccountId && targetAccountRefId) {
-    const [business] = await db
-      .select({ accountId: businesses.accountId })
-      .from(businesses)
-      .where(and(eq(businesses.accountRefId, targetAccountRefId), isNull(businesses.deletedAt)))
-      .limit(1);
-    targetAccountId = business?.accountId ?? null;
-  }
-
-  if (targetAccountRefId) {
-    await db
-      .update(businesses)
-      .set({
-        accountRefId: targetAccountRefId,
-        referredByBusinessId: params.referredByBusinessId,
-        referredByUserId: params.referredByUserId ?? null,
-      })
-      .where(and(eq(businesses.accountRefId, targetAccountRefId), isNull(businesses.deletedAt)));
-    return;
-  }
-
-  if (targetAccountId) {
-    await db
-      .update(businesses)
-      .set({
-        referredByBusinessId: params.referredByBusinessId,
-        referredByUserId: params.referredByUserId ?? null,
-      })
-      .where(and(eq(businesses.accountId, targetAccountId), isNull(businesses.deletedAt)));
-  }
+  const [account] = await db
+    .select({ id: customerAccounts.id })
+    .from(customerAccounts)
+    .where(and(eq(customerAccounts.accountId, params.accountId), isNull(customerAccounts.deletedAt)))
+    .limit(1);
+  // The account's own businesses by account ID; their link is set to match.
+  await db
+    .update(businesses)
+    .set({
+      accountRefId: account?.id ?? null,
+      referredByBusinessId: params.referredByBusinessId,
+      referredByUserId: params.referredByUserId ?? null,
+    })
+    .where(and(eq(businesses.accountId, params.accountId), isNull(businesses.deletedAt)));
 }
 
 export async function getAccountReferralSummary(
   db: DbClient,
-  options: { accountRefId?: number | null; accountId?: string | null; currentBusinessId?: number | null },
+  options: { accountId?: string | null; currentBusinessId?: number | null },
 ) {
   const businessQuery = db
     .select({
@@ -191,9 +162,7 @@ export async function getAccountReferralSummary(
     .from(businesses);
 
   const where =
-    options.accountRefId
-      ? and(eq(businesses.accountRefId, options.accountRefId), isNull(businesses.deletedAt))
-      : options.accountId
+    options.accountId
         ? and(eq(businesses.accountId, options.accountId), isNull(businesses.deletedAt))
         : options.currentBusinessId
           ? and(eq(businesses.id, options.currentBusinessId), isNull(businesses.deletedAt))

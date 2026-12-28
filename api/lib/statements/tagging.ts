@@ -5,6 +5,7 @@ import { and, eq, isNull } from "drizzle-orm";
 import { bills, locations, mobileWalletTransactions } from "@db/schema";
 import { getDb } from "../../queries/connection";
 import { payBillForBusiness } from "../integration-service";
+import { ordinaryBill } from "../bill-visibility";
 import { setWalletCategory } from "./categories";
 
 export interface TagTransactionsInput {
@@ -83,7 +84,7 @@ export async function linkWalletTransactionToBill(input: LinkTransactionInput) {
       status: bills.status,
     })
     .from(bills)
-    .where(and(eq(bills.id, input.billId), eq(bills.businessId, input.businessId), isNull(bills.deletedAt)))
+    .where(and(eq(bills.id, input.billId), eq(bills.businessId, input.businessId), isNull(bills.deletedAt), ordinaryBill()))
     .limit(1);
   if (!bill) throw new Error("Bill not found");
 

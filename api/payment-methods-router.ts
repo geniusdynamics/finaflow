@@ -9,38 +9,31 @@ import { ownAccountsFilter, requireCurrentBusiness, requireOwnAccount } from "./
 
 type Ctx = Parameters<typeof requireCurrentBusiness>[0];
 
-/** A method belongs to the current business or to the account that owns that business. */
+/**
+ * A method belongs to the current business or to the account that owns that business.
+ * The account comes from the business, not the user row, which can lag behind a switch.
+ */
+function ownMethods(ctx: Ctx, businessId: number) {
+  const accountRefId = ctx.user?.currentBusiness?.accountRefId;
+  return or(eq(paymentMethods.businessId, businessId), accountRefId ? eq(paymentMethods.accountRefId, accountRefId) : undefined);
+}
+
 async function requireOwnMethod(ctx: Ctx, paymentMethodId: number) {
   const businessId = await requireCurrentBusiness(ctx);
-  const accountRefId = ctx.user?.currentBusiness?.accountRefId;
   const [method] = await getDb().select({ id: paymentMethods.id }).from(paymentMethods).where(and(
     eq(paymentMethods.id, paymentMethodId),
     isNull(paymentMethods.deletedAt),
-    or(eq(paymentMethods.businessId, businessId), accountRefId ? eq(paymentMethods.accountRefId, accountRefId) : undefined),
+    ownMethods(ctx, businessId),
   )).limit(1);
   if (!method) throw new TRPCError({ code: "NOT_FOUND", message: "Payment method not found" });
 }
 
 export const paymentMethodsRouter = createRouter({
   list: paymentMethodsView.query(async ({ ctx }) => {
-    const db = getDb();
-    const accountRefId = ctx.user?.accountRefId ?? ctx.user?.currentBusiness?.accountRefId ?? null;
-    const currentBusinessId = ctx.user?.currentBusiness?.id ?? ctx.user?.currentBusinessId ?? null;
-
-    if (accountRefId) {
-      return db.select().from(paymentMethods)
-        .where(and(eq(paymentMethods.accountRefId, accountRefId), isNull(paymentMethods.deletedAt)))
-        .orderBy(asc(paymentMethods.sortOrder));
-    }
-
-    if (currentBusinessId) {
-      return db.select().from(paymentMethods)
-        .where(and(eq(paymentMethods.businessId, currentBusinessId), isNull(paymentMethods.deletedAt)))
-        .orderBy(asc(paymentMethods.sortOrder));
-    }
-
-    return db.select().from(paymentMethods)
-      .where(isNull(paymentMethods.deletedAt))
+    const businessId = ctx.user?.currentBusiness?.id;
+    if (!businessId) return [];
+    return getDb().select().from(paymentMethods)
+      .where(and(ownMethods(ctx, businessId), isNull(paymentMethods.deletedAt)))
       .orderBy(asc(paymentMethods.sortOrder));
   }),
 
@@ -56,8 +49,8 @@ export const paymentMethodsRouter = createRouter({
     }))
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
-      const currentBusinessId = ctx.user?.currentBusiness?.id ?? ctx.user?.currentBusinessId ?? null;
-      const accountRefId = ctx.user?.accountRefId ?? ctx.user?.currentBusiness?.accountRefId ?? null;
+      const currentBusinessId = await requireCurrentBusiness(ctx);
+      const accountRefId = ctx.user?.currentBusiness?.accountRefId ?? null;
 
       // If locationId is provided, validate it belongs to the business
       if (input.locationId !== undefined) {
@@ -115,13 +108,11 @@ export const paymentMethodsRouter = createRouter({
     }))
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
-      const businessId = ctx.user?.currentBusiness?.id ?? ctx.user?.currentBusinessId ?? null;
+      const businessId = await requireCurrentBusiness(ctx);
       const { id, ...updates } = input;
-      const where = businessId
-        ? and(eq(paymentMethods.id, id), eq(paymentMethods.businessId, businessId))
-        : eq(paymentMethods.id, id);
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      await db.update(paymentMethods).set(updates as any).where(where);
+      await db.update(paymentMethods).set(updates as any)
+        .where(and(eq(paymentMethods.id, id), eq(paymentMethods.businessId, businessId)));
       return { success: true };
     }),
 
@@ -129,11 +120,9 @@ export const paymentMethodsRouter = createRouter({
     .input(z.object({ id: z.number() }))
     .mutation(async ({ input, ctx }) => {
       const db = getDb();
-      const businessId = ctx.user?.currentBusiness?.id ?? ctx.user?.currentBusinessId ?? null;
-      const where = businessId
-        ? and(eq(paymentMethods.id, input.id), eq(paymentMethods.businessId, businessId))
-        : eq(paymentMethods.id, input.id);
-      await db.update(paymentMethods).set({ deletedAt: new Date() }).where(where);
+      const businessId = await requireCurrentBusiness(ctx);
+      await db.update(paymentMethods).set({ deletedAt: new Date() })
+        .where(and(eq(paymentMethods.id, input.id), eq(paymentMethods.businessId, businessId)));
       return { success: true };
     }),
 
@@ -144,6 +133,7 @@ export const paymentMethodsRouter = createRouter({
       const db = getDb();
       const businessId = ctx.user?.currentBusiness?.id ?? ctx.user?.currentBusinessId;
       if (!businessId) return [];
+      await requireAuthorizedLocation(ctx, input.locationId);
       // Get active junction records for this location
       const junctions = await db.select().from(locationPaymentMethods)
         .where(and(

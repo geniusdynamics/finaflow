@@ -3,7 +3,8 @@
 
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
-import { createRouter, requireAuthorizedLocation, walletImport, walletQuery } from "./middleware";
+import { createRouter, getCurrentBusinessLocationIds, requireAuthorizedEntity, requireAuthorizedLocation, walletImport, walletQuery } from "./middleware";
+import { mobileWalletTransactions } from "@db/schema";
 import { logAudit } from "./lib/audit";
 import {
   MAX_FILES_PER_BATCH,
@@ -183,7 +184,7 @@ export const statementsRouter = createRouter({
       try {
         const businessId = businessIdOf(ctx);
         if (input.locationId) await requireAuthorizedLocation(ctx, input.locationId);
-        return await listStatementImports({ businessId, ...input });
+        return await listStatementImports({ businessId, ...input, locationIds: await getCurrentBusinessLocationIds(ctx) });
       } catch (error) {
         rethrow(error);
       }
@@ -333,6 +334,7 @@ export const statementsRouter = createRouter({
     .mutation(async ({ input, ctx }) => {
       try {
         const businessId = businessIdOf(ctx);
+        await requireAuthorizedEntity(ctx, mobileWalletTransactions, input.walletTxnId);
         const result = await setWalletCategory({
           businessId,
           walletTxnId: input.walletTxnId,
