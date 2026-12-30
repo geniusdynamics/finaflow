@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Documentation
+- Added a [deferred design](docs/superpowers/specs/2026-12-30-genius-unification-design.md)
+  for Genius ID, provisioning and the expense and approval handoff to FinaBill.
+  The [queue](docs/superpowers/specs/README.md) keeps implementation behind all
+  open specifications in both products, including marketing.
+
 ### Fixed
 - Team now asks for the current password when you change your own password.
 - Added regression coverage for business selection, API keys, journal posting
