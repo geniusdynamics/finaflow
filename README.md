@@ -280,6 +280,8 @@ manually replaying a digest.
 
 ## Contributing
 
+See the [design specifications and queue](docs/superpowers/specs/README.md) for approved and deferred work.
+
 Please read [CONTRIBUTING.md](CONTRIBUTING.md) for details on our code of conduct and the process for submitting pull requests.
 
 ## License
