@@ -34,9 +34,9 @@ establish that a service, domain or permission is available.
 
 | Gate | Required evidence |
 | --- | --- |
-| D1 · Identity | FinaBill documents the Genius ID setup on Zitadel. The identity owner confirms one exact discovery issuer, FinaFlow client, callbacks, API audience, signing keys, grant checks and revocation behavior. The suite and Workspace designs name `https://genius.africa`; onboarding and the `GENIUSID_*` convention use `https://id.${ROOT_DOMAIN}` (`https://id.genius.africa`). Compare discovery `issuer` and signed `iss` in the intended environment. Pin one value; never accept both, follow aliases or derive trust from a request. |
+| D1 · Identity | FinaBill documents the Genius ID setup on Zitadel. The identity owner confirms one exact discovery issuer, FinaFlow client, callbacks, API audience, signing keys, grant checks and revocation behavior. Agree the email claim representation and recovery policy for phone-only staff. The suite and Workspace designs name `https://genius.africa`; onboarding and the `GENIUSID_*` convention use `https://id.${ROOT_DOMAIN}` (`https://id.genius.africa`). Compare discovery `issuer` and signed `iss` in the intended environment. Pin one value; never accept both, follow aliases or derive trust from a request. |
 | D2 · Wire | Controller and receivers agree action fields, package/limits catalogue, event and transaction uniqueness, response codes, retry budget and revision ordering. Workspace describes `/api/provisioning` and small integer revisions. Resolve whether siblings require a transaction ID on every action, return `409` for stale lifecycle or order paid credits separately. FinaFlow requires the internal path, epoch milliseconds and stale no-op below. Verify Drive's contract separately; generic OIDC configuration supplies no shared provisioning guarantee. No automatic path fallback or cross-module interpretation. |
-| D3 · Authorization | Agree exact app and role vocabulary, authoritative membership and grant freshness, and how token revisions correspond to effective package revisions. Demonstrate suspension and revocation across sessions, keys and workers. Initial scope is business only. Any personal service requires a separately ratified signed subject mapping and privacy tests. |
+| D3 · Authorization | Agree exact app and role vocabulary, quota defaults for absent products and independent membership and grant checks. Approve a fresh controller-signed org snapshot mapping each module to its last relevant effective revision, including proof validation, expiry, reconciliation deadline and escalation owner. Demonstrate suspension and revocation across sessions, keys and workers. Initial scope is business only. Any personal service requires a separately ratified signed subject mapping and privacy tests. |
 | D4 · Host | Confirm private Genius-only module eligibility, origin routing, isolation, SDK compatibility, receipt storage and authenticated export/import. Review rights and [license obligations](../../../LICENSE) before porting code or assets. Keep private packages, registry details and credentials out of public deliverables. |
 | D5 · Finance and operations | Approve the expense approval policy, posting and reversal rules, source and destination mappings, retention, recovery objectives, reconciliation and single-writer cutover. Name the authority for each integration and every in-flight operation. Prove a restore and a reverse transfer before accepting writes. |
 
@@ -74,27 +74,36 @@ validation fields. The role shown is illustrative until D3.
     "org_name": "Example Studio",
     "context": "business",
     "rev": 1735550400123,
-    "apps": ["finabill", "finaflow"],
+    "apps": ["finabill", "finaflow", "bonga"],
     "roles": ["finaflow:owner"],
     "quotas": {
       "drive_gb": 100,
       "workspace_seats": 10,
-      "bonga_handle": "example",
+      "bonga_handle": "bon.ga/example",
       "bonga_tier": "pro"
     }
   }
 }
 ```
 
-Require nonempty strings for subject, email, organization ID and name;
-both org IDs must equal the verified selection. Accept `business` or
-`personal` as context values. Require an exact positive integer `rev`,
-string arrays for apps and roles, nonnegative integer storage and seats,
-and string handle and tier. Read only flattened `genius_entitlements`;
-never parse raw project role keys, combine grants from different responses,
-or infer FinaFlow capacity from another app's quotas. Require `finaflow`
-and an approved applicable role. Missing, inconsistent or invalid claims
-deny entry. Neither email nor a role label proves record ownership.
+Require nonempty strings for subject, organization ID and name; both org
+IDs must equal the verified selection. Treat `email` as contact data only.
+Never link by email or phone alone, even if verified. For phone-only staff,
+require D1 to specify how both sources represent an unavailable email and
+how to recover the account. Until agreed, keep those identities on their
+authorized legacy path and block enrollment. Never invent an address or
+substitute a shopper OTP. The identity key remains `(issuer, sub)`.
+
+Accept `business` or `personal` as context values. Require an exact positive
+integer `rev`, string arrays for apps and roles, nonnegative integer storage
+and seats, and a string tier. `bonga_handle` is a string such as
+`bon.ga/example` or `null` when no handle is assigned, including customers
+without Bonga. Zero sibling quotas and a null handle are valid. Require
+`finaflow` among the apps and an approved applicable FinaFlow role;
+no other paid product is a prerequisite. Read only flattened
+`genius_entitlements`; never parse raw project role keys, combine grants
+from different responses or infer FinaFlow capacity from another app's
+quotas. Missing or inconsistent required claims deny entry.
 
 **FF-04 — Stable mapping.** The [current schema](../../../db/schema.ts)
 uses businesses, accounts and local users. The following are proposed
@@ -118,9 +127,30 @@ businesses and demo accounts cannot enroll, acquire paid access, migrate
 or write to a real tenant. A local sign-in must never bypass a migrated
 target's restrictions. Keep unconverted customers' existing login.
 
-Compare only revisions agreed in D3. Deny and refresh once for stale claims;
-hold newer claims for signed reconciliation; quarantine equal revisions
-with contradictory effective state. Never provision from login. Recheck
+Use a current controller-signed org snapshot (D3), verified for the pinned
+issuer, target org, audience and validity window. It maps each module to
+its last relevant effective revision. This is a server-side reconciliation
+proof; add no token or UserInfo claim keys. Match the org-wide claim `rev`
+to the current snapshot revision. Deny and refresh once for stale claims;
+reconcile a newer claim before use. Compare **only the snapshot's required
+`finaflow` revision** to the local `last_applied_rev` (FF-09).
+
+- Equal: verify the binding, package, limits and suspension state agree.
+  Check the subject's active membership and current grants independently;
+  the snapshot alone never authorizes a user.
+- Required revision higher: block pending the signed FinaFlow update. A
+  future grant in a token cannot expand access. Local revision higher,
+  missing mapping or contradictory state: deny and reconcile; never regress.
+- Example: the org advances from `1735550400123` to `1735550400124` for
+  another app only. The signed snapshot still requires `1735550400123`
+  for FinaFlow. If local state matches and the subject remains authorized,
+  continue immediately without a FinaFlow event, a new grant or a module
+  floor change. Track the confirmed org revision separately.
+
+Apply revocations immediately. Until the agreed proof is available, fail
+closed with a retryable error, retry within D3's deadline and escalate on
+expiry. Recheck on recovery; never leave a permanent mismatch lock or
+grant access on timeout. Never provision from login. Recheck
 current grants, including removals independent of lifecycle changes, on
 requests, inside writes and before worker effects. Fail closed if freshness
 cannot be established. Revoke affected sessions and queued authority on
@@ -203,8 +233,12 @@ discard it because a newer suspension arrived.
 **FF-09 — Atomicity and ordering.** Keep one `last_applied_rev BIGINT`
 (initially zero) per verified business organization and module across all
 subscriptions, renewals, replacements and writer changes. The controller
-serializes the effective aggregate state. Never derive order from arrival,
-wall-clock time at the receiver or a subscription-local counter.
+serializes the effective aggregate state. A bundle change assigns one target
+revision to every affected product, with a distinct `event_id` per delivery
+to each module, stable across retries. Unaffected modules retain their last
+effective revision in the signed snapshot and require no delivery. Never
+derive order from arrival, wall-clock time at the receiver or a
+subscription-local counter.
 
 1. After authentication and validation, serialize the target in a database
    transaction, including first creation. Check the durable unique event
@@ -353,8 +387,8 @@ and preserve redacted results for independent review.
 | Phase and owner | Required work and exit test |
 | --- | --- |
 | A · Product and security | **AC-01 (FF-01):** Close the two-product queue including marketing and D1–D5. Record the host boundary and exact contracts. A merchant installation cannot list, acquire or invoke private modules, even by direct manifest or API request. Changing a generic connector cannot change Genius ID discovery or trust. A valid merchant-issued token with matching email, subject, org and role still fails. |
-| B · Identity and FinaFlow | **AC-02 (FF-02–06):** Switch one subject between two businesses with different branches and roles during an upload. Zero leaked rows, totals, files or writes. Deny a forged hint, wrong issuer or client, generic tenant connector, reused nonce, stale grant, disabled partner, demo, shopper and two different subjects in the shared consumer org. Exercise failed silent login, logout and unchanged legacy access. |
-| C · Controller and receiver | **AC-03 (FF-07–09):** Verify the exact fixture at ±300 seconds; fail at ±301, changed bytes, duplicate headers or wrong key. Race identical deliveries and a crash after commit: one effect, `200` on replay. Changed payload with the same ID gives `409`. Wrong module and late credit give no grant. Suspend at `1735550400125` before create at `1735550400123`; stale create, equal revision, older resume and a newer package change cannot reopen access. Reconcile binding and require a newer explicit resume. |
+| B · Identity and FinaFlow | **AC-02 (FF-02–06):** Switch one subject between two businesses with different branches and roles during an upload. Zero leaked rows, totals, files or writes. Deny a forged hint, wrong issuer or client, generic tenant connector, reused nonce, stale grant, disabled partner, demo, shopper and two different subjects in the shared consumer org. Exercise failed silent login, logout and unchanged legacy access. Verify phone-only handling under D1 and reject email-only linking. Admit an eligible FinaFlow-only member with a null handle and zero sibling quotas. A signed sibling-only revision change preserves access and the module floor; a future FinaFlow grant stays blocked. Simulate timeout, escalation and successful reconciliation without a new module event. |
+| C · Controller and receiver | **AC-03 (FF-07–09):** Verify the exact fixture at ±300 seconds; fail at ±301, changed bytes, duplicate headers or wrong key. Race identical deliveries and a crash after commit: one effect, `200` on replay. Changed payload with the same ID gives `409`. Wrong module and late credit give no grant. Verify one bundle revision and distinct event IDs for two affected products, with no event for a third unchanged product. Suspend at `1735550400125` before create at `1735550400123`; stale create, equal revision, older resume and a newer package change cannot reopen access. Reconcile binding and require a newer explicit resume. |
 | D · Host and finance | **AC-04 (FF-10–11):** Demonstrate register, categories, receipts and approval journeys on phone and desktop. Deny cross-branch access, self-approval and bypass via direct API. Race two reviewers, edit evidence and retry a failed posting. Only the accepted version posts once; rejection posts nothing. |
 | E · Migration and operations | **AC-05 (FF-12–14):** Repeat dry run, interruption and restore with ID collisions, missing receipt, held account and in-flight webhook. Bad cases block. Require zero unmatched rows or file hashes, zero unapproved permission changes, zero monetary variance and no duplicate delivery. Prove controller, integration, ledger and reversal parity with the legacy writer fenced. |
 | F · Release owners | **AC-06 (FF-15):** Rehearse rollback before and after a host write. Demonstrate an old queue lease cannot post, a replay cannot reopen a hold, and every accepted write, receipt and decision survives. Require finance, security and operations sign-off before expansion. |
